@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -541,4 +542,219 @@ func TestWorkerPoolSize(t *testing.T) {
 			t.Errorf("workerPoolSize() = %d, want between 1 and %d", size, maxConcurrency)
 		}
 	})
+}
+
+func TestRunEmptiesToArchiveColumns(t *testing.T) {
+	ctx := t.Context()
+	var mu sync.Mutex
+	var archived []struct{ projectID, itemID string }
+
+	mockClient := &MockGHClient{
+		GetRepositoriesFunc: func(ctx context.Context, owner string, limit int) ([]string, error) {
+			return []string{"kubescape/repo1"}, nil
+		},
+		GetIssuesAndPullsFunc: func(ctx context.Context, repo string, limit int) ([]string, []PullRequestDetail, error) {
+			return nil, nil, nil
+		},
+		GetProjectItemsWithStateFunc: func(ctx context.Context, owner, board string, limit int) ([]ProjectItem, error) {
+			switch board {
+			case bugTrackingBoard:
+				return []ProjectItem{
+					{ID: "bug-1", URL: "https://github.com/kubescape/repo1/issues/1", Closed: true, InArchive: false},
+					{ID: "bug-2", URL: "https://github.com/kubescape/repo1/issues/2", Closed: true, InArchive: true, StatusName: statusToArchive},
+					{ID: "bug-3", URL: "https://github.com/kubescape/repo1/issues/3", Closed: false, InArchive: false},
+					{ID: "bug-open-in-archive", URL: "https://github.com/kubescape/repo1/issues/4", Closed: false, InArchive: true, StatusName: statusToArchive},
+				}, nil
+			case prTrackingBoard:
+				return []ProjectItem{
+					{ID: "pr-1", URL: "https://github.com/kubescape/repo1/pull/1", Closed: true, InArchive: false},
+					{ID: "pr-3", URL: "https://github.com/kubescape/repo1/pull/3", Closed: false, InArchive: false},
+				}, nil
+			}
+			return nil, nil
+		},
+		GetProjectIDFunc: func(ctx context.Context, owner, board string) (string, error) {
+			return "project-" + board, nil
+		},
+		GetContentIDFunc: func(ctx context.Context, url string) (string, error) {
+			return "content-123", nil
+		},
+		AddProjectItemWithIDsFunc: func(ctx context.Context, projectID, contentID string) (string, error) {
+			return "item-123", nil
+		},
+		AddProjectItemFunc: func(ctx context.Context, owner, board, url string) error {
+			return nil
+		},
+		GetToArchiveFieldOptionFunc: func(ctx context.Context, owner, board string) (string, string, error) {
+			return "field-123", "option-archive", nil
+		},
+		GetSingleSelectOptionsFunc: func(ctx context.Context, owner, board string) (map[string]FieldOption, error) {
+			return statusOptions(), nil
+		},
+		UpdateProjectItemFieldFunc: func(ctx context.Context, projectID, itemID, fieldID, optionID string) error {
+			return nil
+		},
+		GetToArchiveItemsFunc: func(ctx context.Context, owner, board string, limit int) ([]ProjectItem, error) {
+			switch board {
+			case bugTrackingBoard:
+				return []ProjectItem{
+					{ID: "bug-2", URL: "https://github.com/kubescape/repo1/issues/2", Closed: true, InArchive: true, StatusName: statusToArchive},
+					{ID: "bug-old", URL: "https://github.com/kubescape/repo1/issues/99", Closed: true, InArchive: true, StatusName: statusToArchive},
+				}, nil
+			case prTrackingBoard:
+				return []ProjectItem{
+					{ID: "pr-old", URL: "https://github.com/kubescape/repo1/pull/99", Closed: true, InArchive: true, StatusName: statusToArchive},
+				}, nil
+			}
+			return nil, nil
+		},
+		ArchiveProjectItemFunc: func(ctx context.Context, projectID, itemID string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			archived = append(archived, struct{ projectID, itemID string }{projectID, itemID})
+			return nil
+		},
+	}
+
+	out := captureOutput(t, func() { Run(ctx, mockClient) })
+
+	wantArchived := []struct{ projectID, itemID string }{
+		{"project-" + bugTrackingBoard, "bug-1"},
+		{"project-" + bugTrackingBoard, "bug-2"},
+		{"project-" + bugTrackingBoard, "bug-open-in-archive"},
+		{"project-" + bugTrackingBoard, "bug-old"},
+		{"project-" + prTrackingBoard, "pr-1"},
+		{"project-" + prTrackingBoard, "pr-old"},
+	}
+	if len(archived) != len(wantArchived) {
+		t.Fatalf("expected %d archived items, got %d: %+v", len(wantArchived), len(archived), archived)
+	}
+	for _, w := range wantArchived {
+		if !slices.Contains(archived, w) {
+			t.Errorf("missing expected archived item %+v, got %+v", w, archived)
+		}
+	}
+
+	for _, unexpected := range []string{"bug-3", "pr-3"} {
+		for _, got := range archived {
+			if got.itemID == unexpected {
+				t.Errorf("open item %s not in To Archive must not be archived", unexpected)
+			}
+		}
+	}
+
+	wantLines := []string{
+		"archived issue https://github.com/kubescape/repo1/issues/1",
+		"archived issue https://github.com/kubescape/repo1/issues/99",
+		"archived pr https://github.com/kubescape/repo1/pull/1",
+		"archived pr https://github.com/kubescape/repo1/pull/99",
+		"archived: 4 issues, 2 prs",
+	}
+	for _, line := range wantLines {
+		if !strings.Contains(out, line) {
+			t.Errorf("expected output to contain %q, got:\n%s", line, out)
+		}
+	}
+}
+
+func TestEmptyToArchiveColumns_ErrorHandling(t *testing.T) {
+	ctx := t.Context()
+	var mu sync.Mutex
+	var archived []string
+
+	mockClient := &MockGHClient{
+		GetToArchiveItemsFunc: func(ctx context.Context, owner, board string, limit int) ([]ProjectItem, error) {
+			if board == bugTrackingBoard {
+				return nil, errors.New("fetch failed")
+			}
+			return []ProjectItem{
+				{ID: "pr-fail", URL: "https://github.com/kubescape/repo1/pull/10", Closed: true, InArchive: true},
+				{ID: "pr-ok", URL: "https://github.com/kubescape/repo1/pull/11", Closed: true, InArchive: true},
+			}, nil
+		},
+		ArchiveProjectItemFunc: func(ctx context.Context, projectID, itemID string) error {
+			if itemID == "pr-fail" {
+				return errors.New("archive failed")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			archived = append(archived, itemID)
+			return nil
+		},
+	}
+
+	bugItems := []ProjectItem{
+		{ID: "bug-known", URL: "https://github.com/kubescape/repo1/issues/1", Closed: false, InArchive: true},
+	}
+	movedBugItems := []ProjectItem{
+		{ID: "bug-moved", URL: "https://github.com/kubescape/repo1/issues/2", Closed: true},
+	}
+
+	out := captureOutput(t, func() {
+		emptyToArchiveColumns(ctx, mockClient, "project-4", "project-5", bugItems, nil, movedBugItems, nil, 100)
+	})
+
+	for _, id := range []string{"bug-known", "bug-moved", "pr-ok"} {
+		if !slices.Contains(archived, id) {
+			t.Errorf("expected %s to be archived, got %+v", id, archived)
+		}
+	}
+	if slices.Contains(archived, "pr-fail") {
+		t.Errorf("failed item pr-fail should not be recorded as archived")
+	}
+
+	wantSubstrings := []string{
+		fmt.Sprintf("error fetching To Archive items for board %s: fetch failed", bugTrackingBoard),
+		"error archiving pr https://github.com/kubescape/repo1/pull/10 archive failed",
+		"archived: 2 issues, 1 prs",
+	}
+	for _, s := range wantSubstrings {
+		if !strings.Contains(out, s) {
+			t.Errorf("expected output to contain %q, got:\n%s", s, out)
+		}
+	}
+}
+
+func TestArchiveClosedItems_MoveFailureNotArchived(t *testing.T) {
+	ctx := t.Context()
+	var mu sync.Mutex
+	var archived []string
+
+	mockClient := &MockGHClient{
+		GetToArchiveFieldOptionFunc: func(ctx context.Context, owner, board string) (string, string, error) {
+			return "field-123", "option-archive", nil
+		},
+		UpdateProjectItemFieldFunc: func(ctx context.Context, projectID, itemID, fieldID, optionID string) error {
+			if itemID == "bug-fail" {
+				return errors.New("move failed")
+			}
+			return nil
+		},
+		ArchiveProjectItemFunc: func(ctx context.Context, projectID, itemID string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			archived = append(archived, itemID)
+			return nil
+		},
+	}
+
+	bugItems := []ProjectItem{
+		{ID: "bug-fail", URL: "https://github.com/kubescape/repo1/issues/1", Closed: true, InArchive: false},
+		{ID: "bug-ok", URL: "https://github.com/kubescape/repo1/issues/2", Closed: true, InArchive: false},
+	}
+
+	out := captureOutput(t, func() {
+		movedBugs, movedPRs := archiveClosedItems(ctx, mockClient, "project-4", "project-5", bugItems, nil)
+		emptyToArchiveColumns(ctx, mockClient, "project-4", "project-5", bugItems, nil, movedBugs, movedPRs, 100)
+	})
+
+	if !slices.Equal(archived, []string{"bug-ok"}) {
+		t.Errorf("expected only [bug-ok] to be archived, got %+v", archived)
+	}
+	if !strings.Contains(out, "error moving issue to archive https://github.com/kubescape/repo1/issues/1 move failed") {
+		t.Errorf("expected move error log, got:\n%s", out)
+	}
+	if !strings.Contains(out, "archived: 1 issues, 0 prs") {
+		t.Errorf("expected summary 'archived: 1 issues, 0 prs', got:\n%s", out)
+	}
 }

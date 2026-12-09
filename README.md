@@ -5,7 +5,8 @@ open issues and pull requests to the bug and PR boards, moves closed or merged i
 to **To Archive**, moves team PRs (`myTeam`) to **WIP**, routes open PRs between **Waiting on Author**
 and **Needs Reviewer** based on who spoke last in the conversation — plus whether the PR has a
 **merge conflict** or an **outstanding change request** — manages the **`needs-rebase`** label
-on conflicting and resolved PRs across tracked repositories, and prints a priority report of the PRs
+on conflicting and resolved PRs across tracked repositories, empties the **To Archive** column on
+both boards by archiving all items there before exit, and prints a priority report of the PRs
 needing attention.
 
 Routing only ever touches items whose current status is unset, *Waiting on Author*,
@@ -110,8 +111,9 @@ does not itself enforce the review policy or provide an execution sandbox.
 | `TRIAGE_ROUTING_DRY_RUN` | When set to any non-empty value, board routing and label management run in dry-run mode and log intended mutations without writing to GitHub. |
 | `TRIAGE_CONCURRENCY` | Maximum concurrent workers for API operations (defaults to `min(8, max(1, GOMAXPROCS*2))`). |
 
-`TRIAGE_ROUTING_DRY_RUN` gates **board routing and label mutations**. Adding items to boards and
-archiving closed items still write to the live boards while it is set.
+`TRIAGE_ROUTING_DRY_RUN` gates **board routing and label mutations**. Adding items to boards,
+moving closed items to **To Archive**, and archiving items from **To Archive** still write to
+the live boards while it is set.
 
 ## Rollback
 

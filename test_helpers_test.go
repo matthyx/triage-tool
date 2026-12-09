@@ -29,8 +29,10 @@ type MockGHClient struct {
 	GetIssuesAndPullsFunc        func(ctx context.Context, repo string, limit int) ([]string, []PullRequestDetail, error)
 	GetRepositoriesFunc          func(ctx context.Context, owner string, limit int) ([]string, error)
 	GetToArchiveFieldOptionFunc  func(ctx context.Context, owner, board string) (string, string, error)
+	GetToArchiveItemsFunc        func(ctx context.Context, owner, board string, limit int) ([]ProjectItem, error)
 	GetSingleSelectOptionsFunc   func(ctx context.Context, owner, board string) (map[string]FieldOption, error)
 	UpdateProjectItemFieldFunc   func(ctx context.Context, projectID, itemID, fieldID, optionID string) error
+	ArchiveProjectItemFunc       func(ctx context.Context, projectID, itemID string) error
 	AddLabelToPRFunc             func(ctx context.Context, prID, labelID string) error
 	RemoveLabelFromPRFunc        func(ctx context.Context, prID, labelID string) error
 	EnsureRepoLabelFunc          func(ctx context.Context, repo, name, color, description string) (string, error)
@@ -72,12 +74,26 @@ func (m *MockGHClient) GetToArchiveFieldOption(ctx context.Context, owner, board
 	return m.GetToArchiveFieldOptionFunc(ctx, owner, board)
 }
 
+func (m *MockGHClient) GetToArchiveItems(ctx context.Context, owner, board string, limit int) ([]ProjectItem, error) {
+	if m.GetToArchiveItemsFunc != nil {
+		return m.GetToArchiveItemsFunc(ctx, owner, board, limit)
+	}
+	return nil, nil
+}
+
 func (m *MockGHClient) GetSingleSelectOptions(ctx context.Context, owner, board string) (map[string]FieldOption, error) {
 	return m.GetSingleSelectOptionsFunc(ctx, owner, board)
 }
 
 func (m *MockGHClient) UpdateProjectItemField(ctx context.Context, projectID, itemID, fieldID, optionID string) error {
 	return m.UpdateProjectItemFieldFunc(ctx, projectID, itemID, fieldID, optionID)
+}
+
+func (m *MockGHClient) ArchiveProjectItem(ctx context.Context, projectID, itemID string) error {
+	if m.ArchiveProjectItemFunc != nil {
+		return m.ArchiveProjectItemFunc(ctx, projectID, itemID)
+	}
+	return nil
 }
 
 func (m *MockGHClient) AddLabelToPR(ctx context.Context, prID, labelID string) error {

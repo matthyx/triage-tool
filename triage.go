@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mapset "github.com/deckarep/golang-set/v2"
@@ -42,9 +43,10 @@ func Run(ctx context.Context, client GHClient) {
 	bugProjectID, prProjectID := getProjectIDs(ctx, client)
 	newPRItems := addUntrackedItems(ctx, client, bugProjectID, prProjectID, issueURLs, prURLs, allPRDetails)
 	prItems = append(prItems, newPRItems...)
-	archiveClosedItems(ctx, client, bugProjectID, prProjectID, bugItems, prItems)
+	movedBugItems, movedPRItems := archiveClosedItems(ctx, client, bugProjectID, prProjectID, bugItems, prItems)
 	routeOpenPRs(ctx, client, prProjectID, prItems, allPRDetails)
 	syncNeedsRebaseLabels(ctx, client, allPRDetails)
+	emptyToArchiveColumns(ctx, client, bugProjectID, prProjectID, bugItems, prItems, movedBugItems, movedPRItems, 100)
 	printAttentionReport(allPRDetails)
 }
 
@@ -245,7 +247,7 @@ func addUntrackedItems(ctx context.Context, client GHClient, bugProjectID, prPro
 
 }
 
-func archiveClosedItems(ctx context.Context, client GHClient, bugProjectID, prProjectID string, bugItems, prItems []ProjectItem) {
+func archiveClosedItems(ctx context.Context, client GHClient, bugProjectID, prProjectID string, bugItems, prItems []ProjectItem) (movedBugItems, movedPRItems []ProjectItem) {
 	var wg sync.WaitGroup
 	var errBug, errPR error
 	// Archive closed/merged items on both boards
@@ -264,6 +266,7 @@ func archiveClosedItems(ctx context.Context, client GHClient, bugProjectID, prPr
 		panic(errPR)
 	}
 
+	var movedBugMu, movedPRMu sync.Mutex
 	wg.Go(func() {
 		wp := workerpool.New(workerPoolSize())
 		for _, item := range bugItems {
@@ -276,6 +279,9 @@ func archiveClosedItems(ctx context.Context, client GHClient, bugProjectID, prPr
 					fmt.Println("error moving issue to archive", item.URL, err)
 				} else {
 					fmt.Println("moved issue to archive", item.URL)
+					movedBugMu.Lock()
+					movedBugItems = append(movedBugItems, item)
+					movedBugMu.Unlock()
 				}
 			})
 		}
@@ -293,6 +299,9 @@ func archiveClosedItems(ctx context.Context, client GHClient, bugProjectID, prPr
 					fmt.Println("error moving pr to archive", item.URL, err)
 				} else {
 					fmt.Println("moved pr to archive", item.URL)
+					movedPRMu.Lock()
+					movedPRItems = append(movedPRItems, item)
+					movedPRMu.Unlock()
 				}
 			})
 		}
@@ -300,6 +309,66 @@ func archiveClosedItems(ctx context.Context, client GHClient, bugProjectID, prPr
 	})
 	wg.Wait()
 
+	return movedBugItems, movedPRItems
+}
+
+// emptyToArchiveColumns archives every item sitting in the "To Archive" column on both boards.
+func emptyToArchiveColumns(ctx context.Context, client GHClient, bugProjectID, prProjectID string, bugItems, prItems, movedBugItems, movedPRItems []ProjectItem, limit int) {
+	emptyBoard := func(board, projectID, kind string, boardItems, movedItems []ProjectItem) int64 {
+		fetched, err := client.GetToArchiveItems(ctx, "kubescape", board, limit)
+		if err != nil {
+			fmt.Printf("error fetching To Archive items for board %s: %v\n", board, err)
+		}
+
+		seen := make(map[string]bool)
+		var toArchive []ProjectItem
+		addItem := func(item ProjectItem) {
+			if item.ID == "" || seen[item.ID] {
+				return
+			}
+			seen[item.ID] = true
+			toArchive = append(toArchive, item)
+		}
+
+		for _, item := range fetched {
+			addItem(item)
+		}
+		for _, item := range boardItems {
+			if item.InArchive {
+				addItem(item)
+			}
+		}
+		for _, item := range movedItems {
+			addItem(item)
+		}
+
+		var archived atomic.Int64
+		wp := workerpool.New(workerPoolSize())
+		for _, item := range toArchive {
+			wp.Submit(func() {
+				if err := client.ArchiveProjectItem(ctx, projectID, item.ID); err != nil {
+					fmt.Printf("error archiving %s %s %v\n", kind, item.URL, err)
+					return
+				}
+				archived.Add(1)
+				fmt.Printf("archived %s %s\n", kind, item.URL)
+			})
+		}
+		wp.StopWait()
+		return archived.Load()
+	}
+
+	var archivedIssues, archivedPRs int64
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		archivedIssues = emptyBoard(bugTrackingBoard, bugProjectID, "issue", bugItems, movedBugItems)
+	})
+	wg.Go(func() {
+		archivedPRs = emptyBoard(prTrackingBoard, prProjectID, "pr", prItems, movedPRItems)
+	})
+	wg.Wait()
+
+	fmt.Printf("archived: %d issues, %d prs\n", archivedIssues, archivedPRs)
 }
 
 func routeOpenPRs(ctx context.Context, client GHClient, prProjectID string, prItems []ProjectItem, allPRDetails map[string]PullRequestDetail) {

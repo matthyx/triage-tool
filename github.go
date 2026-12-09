@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math/rand/v2"
@@ -39,8 +40,10 @@ type GHClient interface {
 	GetIssuesAndPulls(ctx context.Context, repo string, limit int) ([]string, []PullRequestDetail, error)
 	GetRepositories(ctx context.Context, owner string, limit int) ([]string, error)
 	GetToArchiveFieldOption(ctx context.Context, owner, board string) (fieldID, optionID string, err error)
+	GetToArchiveItems(ctx context.Context, owner, board string, limit int) ([]ProjectItem, error)
 	GetSingleSelectOptions(ctx context.Context, owner, board string) (map[string]FieldOption, error)
 	UpdateProjectItemField(ctx context.Context, projectID, itemID, fieldID, optionID string) error
+	ArchiveProjectItem(ctx context.Context, projectID, itemID string) error
 	AddLabelToPR(ctx context.Context, prID, labelID string) error
 	RemoveLabelFromPR(ctx context.Context, prID, labelID string) error
 	EnsureRepoLabel(ctx context.Context, repo, name, color, description string) (string, error)
@@ -515,6 +518,84 @@ func (c *RealGHClient) GetProjectItemsWithState(ctx context.Context, owner, boar
 	return items, nil
 }
 
+// GetToArchiveItems returns all unarchived project items currently in the "To Archive" column.
+func (c *RealGHClient) GetToArchiveItems(ctx context.Context, owner, board string, limit int) ([]ProjectItem, error) {
+	var items []ProjectItem
+	seenIDs := make(map[string]bool)
+	filterQuery := fmt.Sprintf("status:%q", statusToArchive)
+	boardNum, _ := strconv.Atoi(board)
+	var cursor *githubv4.String
+
+	for {
+		var query struct {
+			Organization struct {
+				ProjectV2 struct {
+					Items struct {
+						Nodes []struct {
+							ID         string
+							IsArchived bool
+							Content    struct {
+								Issue struct {
+									URL   string
+									State string
+								} `graphql:"... on Issue"`
+								PullRequest struct {
+									URL   string
+									State string
+								} `graphql:"... on PullRequest"`
+							}
+						}
+						PageInfo struct {
+							HasNextPage bool
+							EndCursor   githubv4.String
+						}
+					} `graphql:"items(first: $limit, after: $cursor, query: $filterQuery)"`
+				} `graphql:"projectV2(number: $board)"`
+			} `graphql:"organization(login: $owner)"`
+		}
+
+		variables := map[string]any{
+			"owner":       githubv4.String(owner),
+			"board":       githubv4.Int(boardNum),
+			"limit":       githubv4.Int(limit),
+			"cursor":      cursor,
+			"filterQuery": githubv4.String(filterQuery),
+		}
+
+		err := withRetry(func() error { return c.v4Client.Query(ctx, &query, variables) })
+		if err != nil {
+			return nil, err
+		}
+
+		for _, node := range query.Organization.ProjectV2.Items.Nodes {
+			if node.IsArchived || seenIDs[node.ID] {
+				continue
+			}
+			seenIDs[node.ID] = true
+
+			url := cmp.Or(node.Content.Issue.URL, node.Content.PullRequest.URL)
+			if url == "" {
+				continue
+			}
+			state := cmp.Or(node.Content.Issue.State, node.Content.PullRequest.State)
+			items = append(items, ProjectItem{
+				ID:         node.ID,
+				URL:        url,
+				Closed:     state == "CLOSED" || state == "MERGED",
+				InArchive:  true,
+				StatusName: statusToArchive,
+			})
+		}
+
+		if !query.Organization.ProjectV2.Items.PageInfo.HasNextPage {
+			break
+		}
+		cursor = new(query.Organization.ProjectV2.Items.PageInfo.EndCursor)
+	}
+
+	return items, nil
+}
+
 func (c *RealGHClient) GetSingleSelectOptions(ctx context.Context, owner, board string) (map[string]FieldOption, error) {
 	var query struct {
 		Organization struct {
@@ -597,6 +678,22 @@ func (c *RealGHClient) UpdateProjectItemField(ctx context.Context, projectID, it
 		ItemID:    githubv4.ID(itemID),
 		FieldID:   githubv4.ID(fieldID),
 		Value:     ProjectV2FieldValueInput{SingleSelectOptionID: optionID},
+	}
+
+	return withRetry(func() error { return c.v4Client.Mutate(ctx, &mutation, input, nil) })
+}
+
+// ArchiveProjectItem archives a single item in a GitHub Projects V2 board.
+func (c *RealGHClient) ArchiveProjectItem(ctx context.Context, projectID, itemID string) error {
+	var mutation struct {
+		ArchiveProjectV2Item struct {
+			ClientMutationID string
+		} `graphql:"archiveProjectV2Item(input: $input)"`
+	}
+
+	input := githubv4.ArchiveProjectV2ItemInput{
+		ProjectID: githubv4.ID(projectID),
+		ItemID:    githubv4.ID(itemID),
 	}
 
 	return withRetry(func() error { return c.v4Client.Mutate(ctx, &mutation, input, nil) })

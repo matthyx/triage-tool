@@ -1,10 +1,16 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/shurcooL/githubv4"
 )
 
 func TestClassifyReviewStatus(t *testing.T) {
@@ -293,4 +299,157 @@ func TestWithRetry(t *testing.T) {
 			t.Errorf("sleepCalls = %d, want 4", sleepCalls)
 		}
 	})
+}
+
+func TestRealGHClient_GetToArchiveItems(t *testing.T) {
+	var requests []map[string]any
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		requests = append(requests, req.Variables)
+
+		w.Header().Set("Content-Type", "application/json")
+		if req.Variables["cursor"] == nil {
+			_, _ = w.Write([]byte(`{
+				"data": {
+					"organization": {
+						"projectV2": {
+							"items": {
+								"nodes": [
+									{
+										"id": "item-1",
+										"isArchived": false,
+										"content": {"url": "https://github.com/kubescape/repo1/issues/1", "state": "CLOSED"}
+									},
+									{
+										"id": "item-archived",
+										"isArchived": true,
+										"content": {"url": "https://github.com/kubescape/repo1/issues/2", "state": "CLOSED"}
+									},
+									{
+										"id": "item-draft",
+										"isArchived": false,
+										"content": {}
+									}
+								],
+								"pageInfo": {"hasNextPage": true, "endCursor": "cursor-1"}
+							}
+						}
+					}
+				}
+			}`))
+			return
+		}
+
+		_, _ = w.Write([]byte(`{
+			"data": {
+				"organization": {
+					"projectV2": {
+						"items": {
+							"nodes": [
+								{
+									"id": "item-1",
+									"isArchived": false,
+									"content": {"url": "https://github.com/kubescape/repo1/issues/1", "state": "CLOSED"}
+								},
+								{
+									"id": "item-2",
+									"isArchived": false,
+									"content": {"url": "https://github.com/kubescape/repo1/issues/3", "state": "OPEN"}
+								},
+								{
+									"id": "item-3",
+									"isArchived": false,
+									"content": {"url": "https://github.com/kubescape/repo1/pull/4", "state": "MERGED"}
+								}
+							],
+							"pageInfo": {"hasNextPage": false, "endCursor": ""}
+						}
+					}
+				}
+			}
+		}`))
+	}))
+
+	client := &RealGHClient{
+		v4Client: githubv4.NewEnterpriseClient("http://example.com/graphql", srv.Client()),
+	}
+
+	items, err := client.GetToArchiveItems(t.Context(), "kubescape", prTrackingBoard, 100)
+	if err != nil {
+		t.Fatalf("GetToArchiveItems() error = %v", err)
+	}
+
+	if len(requests) != 2 {
+		t.Fatalf("expected 2 paginated requests, got %d", len(requests))
+	}
+	if got := requests[0]["filterQuery"]; got != `status:"To Archive"` {
+		t.Errorf("page 1 filterQuery = %v, want %q", got, `status:"To Archive"`)
+	}
+	if got := requests[1]["cursor"]; got != "cursor-1" {
+		t.Errorf("page 2 cursor = %v, want %q", got, "cursor-1")
+	}
+
+	want := []ProjectItem{
+		{ID: "item-1", URL: "https://github.com/kubescape/repo1/issues/1", Closed: true, InArchive: true, StatusName: statusToArchive},
+		{ID: "item-2", URL: "https://github.com/kubescape/repo1/issues/3", Closed: false, InArchive: true, StatusName: statusToArchive},
+		{ID: "item-3", URL: "https://github.com/kubescape/repo1/pull/4", Closed: true, InArchive: true, StatusName: statusToArchive},
+	}
+	if !slices.Equal(items, want) {
+		t.Errorf("GetToArchiveItems() = %+v, want %+v", items, want)
+	}
+}
+
+func TestRealGHClient_ArchiveProjectItem(t *testing.T) {
+	origRetrySleep := retrySleep
+	defer func() { retrySleep = origRetrySleep }()
+	retrySleep = func(time.Duration) {}
+
+	var attempts atomic.Int64
+	var gotQuery string
+	var gotInput map[string]any
+
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		gotQuery = req.Query
+		if input, ok := req.Variables["input"].(map[string]any); ok {
+			gotInput = input
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if attempts.Add(1) == 1 {
+			_, _ = w.Write([]byte(`{"errors": [{"message": "Something went wrong"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data": {"archiveProjectV2Item": {"clientMutationId": "mut-1"}}}`))
+	}))
+
+	client := &RealGHClient{
+		v4Client: githubv4.NewEnterpriseClient("http://example.com/graphql", srv.Client()),
+	}
+
+	if err := client.ArchiveProjectItem(t.Context(), "project-4", "item-99"); err != nil {
+		t.Fatalf("ArchiveProjectItem() error = %v", err)
+	}
+
+	if attempts.Load() != 2 {
+		t.Errorf("expected 2 attempts (1 transient retry), got %d", attempts.Load())
+	}
+	if !slices.Contains([]string{gotInput["projectId"].(string)}, "project-4") || gotInput["itemId"] != "item-99" {
+		t.Errorf("unexpected mutation input: %+v", gotInput)
+	}
+	if gotQuery == "" {
+		t.Fatal("expected non-empty mutation query")
+	}
 }
