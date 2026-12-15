@@ -675,3 +675,82 @@ func TestRealGHClient_GetIssuesAndPulls(t *testing.T) {
 		}
 	})
 }
+
+func TestRealGHClient_GetRepositories(t *testing.T) {
+	origRetrySleep := retrySleep
+	defer func() { retrySleep = origRetrySleep }()
+	retrySleep = func(time.Duration) {}
+
+	var attempts atomic.Int64
+	var requests []map[string]any
+
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		requests = append(requests, req.Variables)
+
+		if attempts.Add(1) == 1 {
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if req.Variables["cursor"] == nil {
+			_, _ = w.Write([]byte(`{
+				"data": {
+					"organization": {
+						"repositories": {
+							"nodes": [
+								{"name": "repo-empty", "issues": {"totalCount": 0}, "pullRequests": {"totalCount": 0}},
+								{"name": "repo-issues", "issues": {"totalCount": 3}, "pullRequests": {"totalCount": 0}}
+							],
+							"pageInfo": {"hasNextPage": true, "endCursor": "repo-cursor-1"}
+						}
+					}
+				}
+			}`))
+			return
+		}
+
+		_, _ = w.Write([]byte(`{
+			"data": {
+				"organization": {
+					"repositories": {
+						"nodes": [
+							{"name": "repo-issues", "issues": {"totalCount": 3}, "pullRequests": {"totalCount": 0}},
+							{"name": "repo-prs", "issues": {"totalCount": 0}, "pullRequests": {"totalCount": 2}}
+						],
+						"pageInfo": {"hasNextPage": false, "endCursor": ""}
+					}
+				}
+			}
+		}`))
+	}))
+
+	client := &RealGHClient{
+		v4Client: githubv4.NewEnterpriseClient("http://example.com/graphql", srv.Client()),
+	}
+
+	got, err := client.GetRepositories(t.Context(), "kubescape", 100)
+	if err != nil {
+		t.Fatalf("GetRepositories() error = %v", err)
+	}
+
+	// 1 initial 502 attempt + 1 retried page 1 + 1 page 2 = 3 requests.
+	if len(requests) != 3 {
+		t.Fatalf("expected 3 requests (including 1 retry), got %d", len(requests))
+	}
+	if got := requests[2]["cursor"]; got != "repo-cursor-1" {
+		t.Errorf("page 2 cursor = %v, want %q", got, "repo-cursor-1")
+	}
+
+	want := []string{"kubescape/repo-issues", "kubescape/repo-prs"}
+	if !slices.Equal(got, want) {
+		t.Errorf("GetRepositories() = %v, want %v", got, want)
+	}
+}

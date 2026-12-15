@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	mapset "github.com/deckarep/golang-set/v2"
 	"io"
 	"os"
 	"slices"
@@ -25,7 +24,6 @@ type MockGHClient struct {
 	GetContentIDFunc             func(ctx context.Context, url string) (string, error)
 	AddProjectItemWithIDsFunc    func(ctx context.Context, projectID, contentID string) (string, error)
 	GetProjectItemsWithStateFunc func(ctx context.Context, owner, board string, limit int) ([]ProjectItem, error)
-	GetBothProjectItemsFunc      func(ctx context.Context, owner, bugBoard, prBoard string, limit int) (mapset.Set[string], mapset.Set[string], error)
 	GetIssuesAndPullsFunc        func(ctx context.Context, repo string, limit int) ([]string, []PullRequestDetail, error)
 	GetRepositoriesFunc          func(ctx context.Context, owner string, limit int) ([]string, error)
 	GetToArchiveFieldOptionFunc  func(ctx context.Context, owner, board string) (string, string, error)
@@ -56,10 +54,6 @@ func (m *MockGHClient) AddProjectItemWithIDs(ctx context.Context, projectID, con
 
 func (m *MockGHClient) GetProjectItemsWithState(ctx context.Context, owner, board string, limit int) ([]ProjectItem, error) {
 	return m.GetProjectItemsWithStateFunc(ctx, owner, board, limit)
-}
-
-func (m *MockGHClient) GetBothProjectItems(ctx context.Context, owner, bugBoard, prBoard string, limit int) (mapset.Set[string], mapset.Set[string], error) {
-	return m.GetBothProjectItemsFunc(ctx, owner, bugBoard, prBoard, limit)
 }
 
 func (m *MockGHClient) GetIssuesAndPulls(ctx context.Context, repo string, limit int) ([]string, []PullRequestDetail, error) {

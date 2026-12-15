@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/shurcooL/githubv4"
 	"golang.org/x/oauth2"
 )
@@ -39,7 +38,6 @@ type GHClient interface {
 	GetContentID(ctx context.Context, url string) (string, error)
 	AddProjectItemWithIDs(ctx context.Context, projectID, contentID string) (string, error)
 	GetProjectItemsWithState(ctx context.Context, owner, board string, limit int) ([]ProjectItem, error)
-	GetBothProjectItems(ctx context.Context, owner, bugBoard, prBoard string, limit int) (mapset.Set[string], mapset.Set[string], error)
 	GetIssuesAndPulls(ctx context.Context, repo string, limit int) ([]string, []PullRequestDetail, error)
 	GetRepositories(ctx context.Context, owner string, limit int) ([]string, error)
 	GetToArchiveFieldOption(ctx context.Context, owner, board string) (fieldID, optionID string, err error)
@@ -132,7 +130,7 @@ func (c *RealGHClient) GetProjectID(ctx context.Context, owner, board string) (s
 		"board": githubv4.Int(boardNum),
 	}
 
-	err := c.v4Client.Query(ctx, &query, variables)
+	err := withRetry(func() error { return c.v4Client.Query(ctx, &query, variables) })
 	if err != nil {
 		return "", err
 	}
@@ -277,132 +275,6 @@ func (c *RealGHClient) AddProjectItem(ctx context.Context, owner, board, url str
 	return err
 }
 
-func (c *RealGHClient) GetBothProjectItems(ctx context.Context, owner, bugBoard, prBoard string, limit int) (mapset.Set[string], mapset.Set[string], error) {
-	var query struct {
-		Organization struct {
-			BugProject struct {
-				Items struct {
-					Nodes []struct {
-						Content struct {
-							Issue struct {
-								URL string
-							} `graphql:"... on Issue"`
-							PullRequest struct {
-								URL string
-							} `graphql:"... on PullRequest"`
-						}
-					}
-				} `graphql:"items(first: $limit)"`
-			} `graphql:"projectV2(number: $bugBoard)"`
-			PRProject struct {
-				Items struct {
-					Nodes []struct {
-						Content struct {
-							Issue struct {
-								URL string
-							} `graphql:"... on Issue"`
-							PullRequest struct {
-								URL string
-							} `graphql:"... on PullRequest"`
-						}
-					}
-				} `graphql:"items(first: $limit)"`
-			} `graphql:"projectV2(number: $prBoard)"`
-		} `graphql:"organization(login: $owner)"`
-	}
-
-	bugBoardNum, _ := strconv.Atoi(bugBoard)
-	prBoardNum, _ := strconv.Atoi(prBoard)
-	variables := map[string]any{
-		"owner":    githubv4.String(owner),
-		"bugBoard": githubv4.Int(bugBoardNum),
-		"prBoard":  githubv4.Int(prBoardNum),
-		"limit":    githubv4.Int(limit),
-	}
-
-	err := c.v4Client.Query(ctx, &query, variables)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	bugURLs := mapset.NewSet[string]()
-	for _, item := range query.Organization.BugProject.Items.Nodes {
-		if url := item.Content.Issue.URL; url != "" {
-			bugURLs.Add(url)
-		} else if url := item.Content.PullRequest.URL; url != "" {
-			bugURLs.Add(url)
-		}
-	}
-
-	prURLs := mapset.NewSet[string]()
-	for _, item := range query.Organization.PRProject.Items.Nodes {
-		if url := item.Content.Issue.URL; url != "" {
-			prURLs.Add(url)
-		} else if url := item.Content.PullRequest.URL; url != "" {
-			prURLs.Add(url)
-		}
-	}
-	return bugURLs, prURLs, nil
-}
-
-func (c *RealGHClient) GetProjectItems(ctx context.Context, owner, board string, limit int) (mapset.Set[string], error) {
-	urls := mapset.NewSet[string]()
-	var cursor *githubv4.String
-
-	for {
-		var query struct {
-			Organization struct {
-				ProjectV2 struct {
-					Items struct {
-						Nodes []struct {
-							Content struct {
-								Issue struct {
-									URL string
-								} `graphql:"... on Issue"`
-								PullRequest struct {
-									URL string
-								} `graphql:"... on PullRequest"`
-							}
-						}
-						PageInfo struct {
-							HasNextPage bool
-							EndCursor   githubv4.String
-						}
-					} `graphql:"items(first: $limit, after: $cursor)"`
-				} `graphql:"projectV2(number: $board)"`
-			} `graphql:"organization(login: $owner)"`
-		}
-
-		boardNum, _ := strconv.Atoi(board)
-		variables := map[string]any{
-			"owner":  githubv4.String(owner),
-			"board":  githubv4.Int(boardNum),
-			"limit":  githubv4.Int(limit),
-			"cursor": cursor,
-		}
-
-		err := c.v4Client.Query(ctx, &query, variables)
-		if err != nil {
-			return nil, err
-		}
-
-		for _, item := range query.Organization.ProjectV2.Items.Nodes {
-			if url := item.Content.Issue.URL; url != "" {
-				urls.Add(url)
-			} else if url := item.Content.PullRequest.URL; url != "" {
-				urls.Add(url)
-			}
-		}
-
-		if !query.Organization.ProjectV2.Items.PageInfo.HasNextPage {
-			break
-		}
-		cursor = new(query.Organization.ProjectV2.Items.PageInfo.EndCursor)
-	}
-
-	return urls, nil
-}
-
 func (c *RealGHClient) GetProjectItemsWithState(ctx context.Context, owner, board string, limit int) ([]ProjectItem, error) {
 	var items []ProjectItem
 	seenIDs := make(map[string]bool)
@@ -462,7 +334,7 @@ func (c *RealGHClient) GetProjectItemsWithState(ctx context.Context, owner, boar
 				"filterQuery": githubv4.String(filterQuery),
 			}
 
-			err := c.v4Client.Query(ctx, &query, variables)
+			err := withRetry(func() error { return c.v4Client.Query(ctx, &query, variables) })
 			if err != nil {
 				return nil, err
 			}
@@ -628,7 +500,7 @@ func (c *RealGHClient) GetSingleSelectOptions(ctx context.Context, owner, board 
 		"board": githubv4.Int(boardNum),
 	}
 
-	err := c.v4Client.Query(ctx, &query, variables)
+	err := withRetry(func() error { return c.v4Client.Query(ctx, &query, variables) })
 	if err != nil {
 		return nil, err
 	}
@@ -917,56 +789,65 @@ func (c *RealGHClient) getOpenPulls(ctx context.Context, owner, name, repo strin
 	return pulls, nil
 }
 
-func (c *RealGHClient) GetIssues(ctx context.Context, repo string, limit int) ([]string, error) {
-	owner, name, ok := strings.Cut(repo, "/")
-	if !ok {
-		return nil, fmt.Errorf("invalid repo format: %s", repo)
-	}
-	return c.getOpenIssues(ctx, owner, name, limit)
-}
-
-func (c *RealGHClient) GetPulls(ctx context.Context, repo string, limit int) ([]PullRequestDetail, error) {
-	owner, name, ok := strings.Cut(repo, "/")
-	if !ok {
-		return nil, fmt.Errorf("invalid repo format: %s", repo)
-	}
-	return c.getOpenPulls(ctx, owner, name, repo, limit)
-}
-
 func (c *RealGHClient) GetRepositories(ctx context.Context, owner string, limit int) ([]string, error) {
-	var query struct {
-		Organization struct {
-			Repositories struct {
-				Nodes []struct {
-					Name   string
-					Issues struct {
-						TotalCount int
-					} `graphql:"issues(states: OPEN)"`
-					PullRequests struct {
-						TotalCount int
-					} `graphql:"pullRequests(states: OPEN)"`
-				}
-			} `graphql:"repositories(first: $limit, privacy: PUBLIC, isArchived: false)"`
-		} `graphql:"organization(login: $owner)"`
-	}
-
-	variables := map[string]any{
-		"owner": githubv4.String(owner),
-		"limit": githubv4.Int(limit),
-	}
-
-	err := c.v4Client.Query(ctx, &query, variables)
-	if err != nil {
-		return nil, err
+	pageLimit := limit
+	if pageLimit <= 0 || pageLimit > 100 {
+		pageLimit = 100
 	}
 
 	var names []string
-	for _, repo := range query.Organization.Repositories.Nodes {
-		if repo.Issues.TotalCount == 0 && repo.PullRequests.TotalCount == 0 {
-			continue
+	seen := make(map[string]bool)
+	var cursor *githubv4.String
+
+	for {
+		var query struct {
+			Organization struct {
+				Repositories struct {
+					Nodes []struct {
+						Name   string
+						Issues struct {
+							TotalCount int
+						} `graphql:"issues(states: OPEN)"`
+						PullRequests struct {
+							TotalCount int
+						} `graphql:"pullRequests(states: OPEN)"`
+					}
+					PageInfo struct {
+						HasNextPage bool
+						EndCursor   githubv4.String
+					}
+				} `graphql:"repositories(first: $limit, after: $cursor, privacy: PUBLIC, isArchived: false)"`
+			} `graphql:"organization(login: $owner)"`
 		}
-		names = append(names, owner+"/"+repo.Name)
+
+		variables := map[string]any{
+			"owner":  githubv4.String(owner),
+			"limit":  githubv4.Int(pageLimit),
+			"cursor": cursor,
+		}
+
+		if err := withRetry(func() error { return c.v4Client.Query(ctx, &query, variables) }); err != nil {
+			return nil, err
+		}
+
+		for _, repo := range query.Organization.Repositories.Nodes {
+			if repo.Issues.TotalCount == 0 && repo.PullRequests.TotalCount == 0 {
+				continue
+			}
+			fullName := owner + "/" + repo.Name
+			if seen[fullName] {
+				continue
+			}
+			seen[fullName] = true
+			names = append(names, fullName)
+		}
+
+		if !query.Organization.Repositories.PageInfo.HasNextPage {
+			break
+		}
+		cursor = new(query.Organization.Repositories.PageInfo.EndCursor)
 	}
+
 	return names, nil
 }
 
