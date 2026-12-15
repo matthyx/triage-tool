@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -188,6 +189,9 @@ func TestIsTransientError(t *testing.T) {
 		{name: "Something went wrong", err: errors.New("Something went wrong while executing your query on 2026-10-20T10:12:44Z"), want: true},
 		{name: "temporary conflict", err: errors.New("temporary conflict occurred"), want: true},
 		{name: "secondary rate limit", err: errors.New("You have exceeded a secondary rate limit"), want: true},
+		{name: "502 Bad Gateway", err: errors.New("non-200 OK status code: 502 Bad Gateway body: \"\""), want: true},
+		{name: "503 Service Unavailable", err: errors.New("non-200 OK status code: 503 Service Unavailable body: \"\""), want: true},
+		{name: "504 Gateway Timeout", err: errors.New("non-200 OK status code: 504 Gateway Timeout body: \"\""), want: true},
 		{name: "permanent error", err: errors.New("Could not resolve to a Repository with the name 'foo'"), want: false},
 	}
 
@@ -452,4 +456,222 @@ func TestRealGHClient_ArchiveProjectItem(t *testing.T) {
 	if gotQuery == "" {
 		t.Fatal("expected non-empty mutation query")
 	}
+}
+
+func TestRealGHClient_GetIssuesAndPulls(t *testing.T) {
+	origRetrySleep := retrySleep
+	defer func() { retrySleep = origRetrySleep }()
+	retrySleep = func(time.Duration) {}
+
+	t.Run("invalid repo format fails before making requests", func(t *testing.T) {
+		var calls atomic.Int64
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+		}))
+		client := &RealGHClient{
+			v4Client: githubv4.NewEnterpriseClient("http://example.com/graphql", srv.Client()),
+		}
+		if _, _, err := client.GetIssuesAndPulls(t.Context(), "kubescape", 100); err == nil {
+			t.Fatal("expected error for invalid repo format, got nil")
+		}
+		if calls.Load() != 0 {
+			t.Errorf("expected 0 HTTP calls, got %d", calls.Load())
+		}
+	})
+
+	t.Run("paginates issues and pulls separately with capped PR page size and retry", func(t *testing.T) {
+		var issueRequests []map[string]any
+		var prRequests []map[string]any
+		var prAttempts atomic.Int64
+
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Query     string         `json:"query"`
+				Variables map[string]any `json:"variables"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatalf("decode request: %v", err)
+			}
+
+			switch {
+			case strings.Contains(req.Query, "issues("):
+				issueRequests = append(issueRequests, req.Variables)
+				w.Header().Set("Content-Type", "application/json")
+				if req.Variables["cursor"] == nil {
+					_, _ = w.Write([]byte(`{
+						"data": {
+							"repository": {
+								"issues": {
+									"nodes": [
+										{"url": "https://github.com/kubescape/kubescape/issues/1"},
+										{"url": "https://github.com/kubescape/kubescape/issues/2"}
+									],
+									"pageInfo": {"hasNextPage": true, "endCursor": "issue-cursor-1"}
+								}
+							}
+						}
+					}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{
+					"data": {
+						"repository": {
+							"issues": {
+								"nodes": [
+									{"url": "https://github.com/kubescape/kubescape/issues/2"},
+									{"url": "https://github.com/kubescape/kubescape/issues/3"}
+								],
+								"pageInfo": {"hasNextPage": false, "endCursor": ""}
+							}
+						}
+					}
+				}`))
+
+			case strings.Contains(req.Query, "pullRequests("):
+				prRequests = append(prRequests, req.Variables)
+				if prAttempts.Add(1) == 1 {
+					http.Error(w, "Bad Gateway", http.StatusBadGateway)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if req.Variables["cursor"] == nil {
+					_, _ = w.Write([]byte(`{
+						"data": {
+							"repository": {
+								"pullRequests": {
+									"nodes": [
+										{
+											"id": "pr-id-1",
+											"url": "https://github.com/kubescape/kubescape/pull/101",
+											"title": "First PR",
+											"isDraft": false,
+											"updatedAt": "2026-12-14T10:00:00Z",
+											"reviewDecision": "REVIEW_REQUIRED",
+											"mergeable": "MERGEABLE",
+											"author": {"login": "alice", "__typename": "User"},
+											"labels": {"nodes": [{"id": "lbl-1", "name": "needs-rebase"}]},
+											"commits": {"nodes": [{"commit": {"committedDate": "2026-12-14T09:00:00Z", "statusCheckRollup": {"state": "SUCCESS"}}}]},
+											"comments": {"nodes": [{"createdAt": "2026-12-14T09:30:00Z", "author": {"login": "alice", "__typename": "User"}}]},
+											"reviews": {"nodes": [
+												{"submittedAt": null, "state": "PENDING", "author": {"login": "matthyx", "__typename": "User"}},
+												{"submittedAt": "2026-12-14T09:15:00Z", "state": "COMMENTED", "author": {"login": "coderabbitai", "__typename": "Bot"}}
+											]}
+										}
+									],
+									"pageInfo": {"hasNextPage": true, "endCursor": "pr-cursor-1"}
+								}
+							}
+						}
+					}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{
+					"data": {
+						"repository": {
+							"pullRequests": {
+								"nodes": [
+									{
+										"id": "pr-id-1",
+										"url": "https://github.com/kubescape/kubescape/pull/101",
+										"title": "First PR",
+										"isDraft": false,
+										"updatedAt": "2026-12-14T10:00:00Z",
+										"reviewDecision": "REVIEW_REQUIRED",
+										"mergeable": "MERGEABLE",
+										"author": {"login": "alice", "__typename": "User"},
+										"labels": {"nodes": []},
+										"commits": {"nodes": []},
+										"comments": {"nodes": []},
+										"reviews": {"nodes": []}
+									},
+									{
+										"id": "pr-id-2",
+										"url": "https://github.com/kubescape/kubescape/pull/6764",
+										"title": "Second PR",
+										"isDraft": false,
+										"updatedAt": "2026-12-14T18:54:07Z",
+										"reviewDecision": "REVIEW_REQUIRED",
+										"mergeable": "MERGEABLE",
+										"author": {"login": "vjkumar2756", "__typename": "User"},
+										"labels": {"nodes": []},
+										"commits": {"nodes": []},
+										"comments": {"nodes": []},
+										"reviews": {"nodes": []}
+									}
+								],
+								"pageInfo": {"hasNextPage": false, "endCursor": ""}
+							}
+						}
+					}
+				}`))
+
+			default:
+				t.Fatalf("unexpected query: %s", req.Query)
+			}
+		}))
+
+		client := &RealGHClient{
+			v4Client: githubv4.NewEnterpriseClient("http://example.com/graphql", srv.Client()),
+		}
+
+		issues, pulls, err := client.GetIssuesAndPulls(t.Context(), "kubescape/kubescape", 100)
+		if err != nil {
+			t.Fatalf("GetIssuesAndPulls() error = %v", err)
+		}
+
+		if len(issueRequests) != 2 {
+			t.Fatalf("expected 2 issue page requests, got %d", len(issueRequests))
+		}
+		if got := issueRequests[0]["limit"]; got != float64(100) {
+			t.Errorf("issue page 1 limit = %v, want 100", got)
+		}
+		if got := issueRequests[1]["cursor"]; got != "issue-cursor-1" {
+			t.Errorf("issue page 2 cursor = %v, want %q", got, "issue-cursor-1")
+		}
+
+		// 1 initial 502 attempt + 1 retried page 1 + 1 page 2 = 3 PR requests.
+		if len(prRequests) != 3 {
+			t.Fatalf("expected 3 PR requests (including 1 retry), got %d", len(prRequests))
+		}
+		if got := prRequests[0]["limit"]; got != float64(prPageLimit) {
+			t.Errorf("PR page 1 limit = %v, want %d", got, prPageLimit)
+		}
+		if got := prRequests[2]["cursor"]; got != "pr-cursor-1" {
+			t.Errorf("PR page 2 cursor = %v, want %q", got, "pr-cursor-1")
+		}
+
+		wantIssues := []string{
+			"https://github.com/kubescape/kubescape/issues/1",
+			"https://github.com/kubescape/kubescape/issues/2",
+			"https://github.com/kubescape/kubescape/issues/3",
+		}
+		if !slices.Equal(issues, wantIssues) {
+			t.Errorf("issues = %v, want %v", issues, wantIssues)
+		}
+
+		if len(pulls) != 2 {
+			t.Fatalf("len(pulls) = %d, want 2", len(pulls))
+		}
+		if pulls[0].URL != "https://github.com/kubescape/kubescape/pull/101" ||
+			pulls[1].URL != "https://github.com/kubescape/kubescape/pull/6764" {
+			t.Errorf("unexpected pull URLs: %+v", pulls)
+		}
+
+		p0 := pulls[0]
+		wantCommitAt := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
+		if p0.Repository != "kubescape/kubescape" ||
+			p0.Author != "alice" ||
+			p0.CIState != "SUCCESS" ||
+			!p0.LastCommitAt.Equal(wantCommitAt) ||
+			!slices.Equal(p0.Labels, []Label{{ID: "lbl-1", Name: "needs-rebase"}}) {
+			t.Errorf("unexpected PR[0] fields: %+v", p0)
+		}
+		wantConv := []CommentEvent{
+			{Login: "coderabbitai", IsBot: true, At: time.Date(2026, 12, 14, 9, 15, 0, 0, time.UTC), State: "COMMENTED"},
+			{Login: "alice", IsBot: false, At: time.Date(2026, 12, 14, 9, 30, 0, 0, time.UTC)},
+		}
+		if !slices.Equal(p0.Conversation, wantConv) {
+			t.Errorf("PR[0].Conversation = %+v, want %+v", p0.Conversation, wantConv)
+		}
+	})
 }

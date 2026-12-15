@@ -17,7 +17,10 @@ import (
 	"golang.org/x/oauth2"
 )
 
-const commentHistoryLimit = 30
+const (
+	commentHistoryLimit = 30
+	prPageLimit         = 25
+)
 
 // actor selects the Actor interface's login plus its concrete type. A deleted
 // account yields a null author, hence the zero value and Typename == "".
@@ -205,7 +208,10 @@ func isTransientError(err error) bool {
 	s := err.Error()
 	return strings.Contains(s, "temporary conflict") ||
 		strings.Contains(s, "Something went wrong") ||
-		strings.Contains(s, "secondary rate limit")
+		strings.Contains(s, "secondary rate limit") ||
+		strings.Contains(s, "502 Bad Gateway") ||
+		strings.Contains(s, "503 Service Unavailable") ||
+		strings.Contains(s, "504 Gateway Timeout")
 }
 
 var retrySleep = time.Sleep
@@ -705,140 +711,226 @@ func (c *RealGHClient) GetIssuesAndPulls(ctx context.Context, repo string, limit
 		return nil, nil, fmt.Errorf("invalid repo format: %s", repo)
 	}
 
-	var query struct {
-		Repository struct {
-			Issues struct {
-				Nodes []struct {
-					URL string
-				}
-			} `graphql:"issues(first: $limit, states: OPEN)"`
-			PullRequests struct {
-				Nodes []struct {
-					ID             string
-					URL            string
-					Title          string
-					IsDraft        bool
-					UpdatedAt      time.Time
-					ReviewDecision string
-					Mergeable      string
-					Author         actor
-					Labels         struct {
-						Nodes []struct {
-							ID   string
-							Name string
-						}
-					} `graphql:"labels(first: 100)"`
-					Commits        struct {
-						Nodes []struct {
-							Commit struct {
-								CommittedDate     time.Time
-								StatusCheckRollup struct {
-									State string
-								}
-							}
-						}
-					} `graphql:"commits(last: 1)"`
-					Comments struct {
-						Nodes []struct {
-							CreatedAt time.Time
-							Author    actor
-						}
-					} `graphql:"comments(last: $commentLimit)"`
-					Reviews struct {
-						Nodes []struct {
-							SubmittedAt time.Time
-							State       string
-							Author      actor
-						}
-					} `graphql:"reviews(last: $commentLimit)"`
-				}
-			} `graphql:"pullRequests(first: $limit, states: OPEN)"`
-		} `graphql:"repository(owner: $owner, name: $name)"`
-	}
-
-	variables := map[string]any{
-		"owner":        githubv4.String(owner),
-		"name":         githubv4.String(name),
-		"limit":        githubv4.Int(limit),
-		"commentLimit": githubv4.Int(commentHistoryLimit),
-	}
-
-	err := c.v4Client.Query(ctx, &query, variables)
+	issues, err := c.getOpenIssues(ctx, owner, name, limit)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	issues := make([]string, len(query.Repository.Issues.Nodes))
-	for i, issue := range query.Repository.Issues.Nodes {
-		issues[i] = issue.URL
-	}
-
-	pulls := make([]PullRequestDetail, len(query.Repository.PullRequests.Nodes))
-	for i, pr := range query.Repository.PullRequests.Nodes {
-		ciState := ""
-		var lastCommitAt time.Time
-		if len(pr.Commits.Nodes) > 0 {
-			ciState = pr.Commits.Nodes[0].Commit.StatusCheckRollup.State
-			lastCommitAt = pr.Commits.Nodes[0].Commit.CommittedDate
-		}
-
-		type timedEvent struct {
-			at    time.Time
-			event CommentEvent
-		}
-		timed := make([]timedEvent, 0, len(pr.Comments.Nodes)+len(pr.Reviews.Nodes))
-		for _, c := range pr.Comments.Nodes {
-			timed = append(timed, timedEvent{c.CreatedAt, CommentEvent{Login: c.Author.Login, IsBot: !c.Author.isHuman(), At: c.CreatedAt}})
-		}
-		for _, r := range pr.Reviews.Nodes {
-			// PENDING reviews are unsubmitted drafts, invisible to everyone else,
-			// and carry a null submittedAt.
-			if r.State == "PENDING" {
-				continue
-			}
-			timed = append(timed, timedEvent{r.SubmittedAt, CommentEvent{Login: r.Author.Login, IsBot: !r.Author.isHuman(), At: r.SubmittedAt, State: r.State}})
-		}
-		// Stable: a review and a comment can share a timestamp, and an unstable
-		// sort could flip which one is "last speaker" between runs.
-		slices.SortStableFunc(timed, func(a, b timedEvent) int { return a.at.Compare(b.at) })
-
-		conversation := make([]CommentEvent, len(timed))
-		for j, t := range timed {
-			conversation[j] = t.event
-		}
-
-		var labels []Label
-		for _, l := range pr.Labels.Nodes {
-			labels = append(labels, Label{ID: l.ID, Name: l.Name})
-		}
-
-		pulls[i] = PullRequestDetail{
-			ID:             pr.ID,
-			URL:            pr.URL,
-			Title:          pr.Title,
-			Repository:     repo,
-			Author:         pr.Author.Login,
-			IsDraft:        pr.IsDraft,
-			UpdatedAt:      pr.UpdatedAt,
-			ReviewDecision: pr.ReviewDecision,
-			CIState:        ciState,
-			Conversation:   conversation,
-			Mergeable:      pr.Mergeable,
-			LastCommitAt:   lastCommitAt,
-			Labels:         labels,
-		}
+	pulls, err := c.getOpenPulls(ctx, owner, name, repo, limit)
+	if err != nil {
+		return nil, nil, err
 	}
 	return issues, pulls, nil
 }
 
+func (c *RealGHClient) getOpenIssues(ctx context.Context, owner, name string, limit int) ([]string, error) {
+	pageLimit := limit
+	if pageLimit <= 0 || pageLimit > 100 {
+		pageLimit = 100
+	}
+
+	var issues []string
+	seen := make(map[string]bool)
+	var cursor *githubv4.String
+
+	for {
+		var query struct {
+			Repository struct {
+				Issues struct {
+					Nodes []struct {
+						URL string
+					}
+					PageInfo struct {
+						HasNextPage bool
+						EndCursor   githubv4.String
+					}
+				} `graphql:"issues(first: $limit, after: $cursor, states: OPEN)"`
+			} `graphql:"repository(owner: $owner, name: $name)"`
+		}
+
+		variables := map[string]any{
+			"owner":  githubv4.String(owner),
+			"name":   githubv4.String(name),
+			"limit":  githubv4.Int(pageLimit),
+			"cursor": cursor,
+		}
+
+		if err := withRetry(func() error { return c.v4Client.Query(ctx, &query, variables) }); err != nil {
+			return nil, err
+		}
+
+		for _, issue := range query.Repository.Issues.Nodes {
+			if issue.URL == "" || seen[issue.URL] {
+				continue
+			}
+			seen[issue.URL] = true
+			issues = append(issues, issue.URL)
+		}
+
+		if !query.Repository.Issues.PageInfo.HasNextPage {
+			break
+		}
+		cursor = new(query.Repository.Issues.PageInfo.EndCursor)
+	}
+
+	return issues, nil
+}
+
+func (c *RealGHClient) getOpenPulls(ctx context.Context, owner, name, repo string, limit int) ([]PullRequestDetail, error) {
+	pageLimit := prPageLimit
+	if limit > 0 {
+		pageLimit = min(limit, prPageLimit)
+	}
+
+	var pulls []PullRequestDetail
+	seen := make(map[string]bool)
+	var cursor *githubv4.String
+
+	for {
+		var query struct {
+			Repository struct {
+				PullRequests struct {
+					Nodes []struct {
+						ID             string
+						URL            string
+						Title          string
+						IsDraft        bool
+						UpdatedAt      time.Time
+						ReviewDecision string
+						Mergeable      string
+						Author         actor
+						Labels         struct {
+							Nodes []struct {
+								ID   string
+								Name string
+							}
+						} `graphql:"labels(first: 100)"`
+						Commits struct {
+							Nodes []struct {
+								Commit struct {
+									CommittedDate     time.Time
+									StatusCheckRollup struct {
+										State string
+									}
+								}
+							}
+						} `graphql:"commits(last: 1)"`
+						Comments struct {
+							Nodes []struct {
+								CreatedAt time.Time
+								Author    actor
+							}
+						} `graphql:"comments(last: $commentLimit)"`
+						Reviews struct {
+							Nodes []struct {
+								SubmittedAt time.Time
+								State       string
+								Author      actor
+							}
+						} `graphql:"reviews(last: $commentLimit)"`
+					}
+					PageInfo struct {
+						HasNextPage bool
+						EndCursor   githubv4.String
+					}
+				} `graphql:"pullRequests(first: $limit, after: $cursor, states: OPEN)"`
+			} `graphql:"repository(owner: $owner, name: $name)"`
+		}
+
+		variables := map[string]any{
+			"owner":        githubv4.String(owner),
+			"name":         githubv4.String(name),
+			"limit":        githubv4.Int(pageLimit),
+			"cursor":       cursor,
+			"commentLimit": githubv4.Int(commentHistoryLimit),
+		}
+
+		if err := withRetry(func() error { return c.v4Client.Query(ctx, &query, variables) }); err != nil {
+			return nil, err
+		}
+
+		for _, pr := range query.Repository.PullRequests.Nodes {
+			if pr.URL == "" || seen[pr.URL] {
+				continue
+			}
+			seen[pr.URL] = true
+
+			ciState := ""
+			var lastCommitAt time.Time
+			if len(pr.Commits.Nodes) > 0 {
+				ciState = pr.Commits.Nodes[0].Commit.StatusCheckRollup.State
+				lastCommitAt = pr.Commits.Nodes[0].Commit.CommittedDate
+			}
+
+			type timedEvent struct {
+				at    time.Time
+				event CommentEvent
+			}
+			timed := make([]timedEvent, 0, len(pr.Comments.Nodes)+len(pr.Reviews.Nodes))
+			for _, c := range pr.Comments.Nodes {
+				timed = append(timed, timedEvent{c.CreatedAt, CommentEvent{Login: c.Author.Login, IsBot: !c.Author.isHuman(), At: c.CreatedAt}})
+			}
+			for _, r := range pr.Reviews.Nodes {
+				// PENDING reviews are unsubmitted drafts, invisible to everyone else,
+				// and carry a null submittedAt.
+				if r.State == "PENDING" {
+					continue
+				}
+				timed = append(timed, timedEvent{r.SubmittedAt, CommentEvent{Login: r.Author.Login, IsBot: !r.Author.isHuman(), At: r.SubmittedAt, State: r.State}})
+			}
+			// Stable: a review and a comment can share a timestamp, and an unstable
+			// sort could flip which one is "last speaker" between runs.
+			slices.SortStableFunc(timed, func(a, b timedEvent) int { return a.at.Compare(b.at) })
+
+			conversation := make([]CommentEvent, len(timed))
+			for j, t := range timed {
+				conversation[j] = t.event
+			}
+
+			var labels []Label
+			for _, l := range pr.Labels.Nodes {
+				labels = append(labels, Label{ID: l.ID, Name: l.Name})
+			}
+
+			pulls = append(pulls, PullRequestDetail{
+				ID:             pr.ID,
+				URL:            pr.URL,
+				Title:          pr.Title,
+				Repository:     repo,
+				Author:         pr.Author.Login,
+				IsDraft:        pr.IsDraft,
+				UpdatedAt:      pr.UpdatedAt,
+				ReviewDecision: pr.ReviewDecision,
+				CIState:        ciState,
+				Conversation:   conversation,
+				Mergeable:      pr.Mergeable,
+				LastCommitAt:   lastCommitAt,
+				Labels:         labels,
+			})
+		}
+
+		if !query.Repository.PullRequests.PageInfo.HasNextPage {
+			break
+		}
+		cursor = new(query.Repository.PullRequests.PageInfo.EndCursor)
+	}
+
+	return pulls, nil
+}
+
 func (c *RealGHClient) GetIssues(ctx context.Context, repo string, limit int) ([]string, error) {
-	issues, _, err := c.GetIssuesAndPulls(ctx, repo, limit)
-	return issues, err
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok {
+		return nil, fmt.Errorf("invalid repo format: %s", repo)
+	}
+	return c.getOpenIssues(ctx, owner, name, limit)
 }
 
 func (c *RealGHClient) GetPulls(ctx context.Context, repo string, limit int) ([]PullRequestDetail, error) {
-	_, pulls, err := c.GetIssuesAndPulls(ctx, repo, limit)
-	return pulls, err
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok {
+		return nil, fmt.Errorf("invalid repo format: %s", repo)
+	}
+	return c.getOpenPulls(ctx, owner, name, repo, limit)
 }
 
 func (c *RealGHClient) GetRepositories(ctx context.Context, owner string, limit int) ([]string, error) {
