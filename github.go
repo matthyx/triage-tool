@@ -715,6 +715,12 @@ func (c *RealGHClient) getOpenPulls(ctx context.Context, owner, name, repo strin
 								}
 							}
 						} `graphql:"reviews(last: $commentLimit)"`
+						UserContentEdits struct {
+							Nodes []struct {
+								EditedAt time.Time
+								Editor   actor
+							}
+						} `graphql:"userContentEdits(first: 5)"`
 					}
 					PageInfo struct {
 						HasNextPage bool
@@ -783,21 +789,29 @@ func (c *RealGHClient) getOpenPulls(ctx context.Context, owner, name, repo strin
 				labels = append(labels, Label{ID: l.ID, Name: l.Name})
 			}
 
+			var lastAuthorBodyEditAt time.Time
+			for _, e := range pr.UserContentEdits.Nodes {
+				if e.Editor.isHuman() && !isBotLogin(e.Editor.Login) && e.Editor.Login == pr.Author.Login && e.EditedAt.After(lastAuthorBodyEditAt) {
+					lastAuthorBodyEditAt = e.EditedAt
+				}
+			}
+
 			pulls = append(pulls, PullRequestDetail{
-				ID:             pr.ID,
-				URL:            pr.URL,
-				Title:          pr.Title,
-				Repository:     repo,
-				Author:         pr.Author.Login,
-				IsDraft:        pr.IsDraft,
-				UpdatedAt:      pr.UpdatedAt,
-				ReviewDecision: pr.ReviewDecision,
-				CIState:        ciState,
-				Conversation:   conversation,
-				Mergeable:      pr.Mergeable,
-				HeadRefOid:     pr.HeadRefOid,
-				LastCommitAt:   lastCommitAt,
-				Labels:         labels,
+				ID:                   pr.ID,
+				URL:                  pr.URL,
+				Title:                pr.Title,
+				Repository:           repo,
+				Author:               pr.Author.Login,
+				IsDraft:              pr.IsDraft,
+				UpdatedAt:            pr.UpdatedAt,
+				ReviewDecision:       pr.ReviewDecision,
+				CIState:              ciState,
+				Conversation:         conversation,
+				Mergeable:            pr.Mergeable,
+				HeadRefOid:           pr.HeadRefOid,
+				LastCommitAt:         lastCommitAt,
+				LastAuthorBodyEditAt: lastAuthorBodyEditAt,
+				Labels:               labels,
 			})
 		}
 

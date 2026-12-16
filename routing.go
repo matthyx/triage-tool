@@ -62,10 +62,11 @@ type PullRequestDetail struct {
 	ReviewDecision string
 	CIState        string
 	Conversation   []CommentEvent // oldest first
-	Mergeable      string         // MergeableState: "MERGEABLE" | "CONFLICTING" | "UNKNOWN" | ""
-	HeadRefOid     string         // SHA of the PR's current head commit
-	LastCommitAt   time.Time      // committedDate of the PR tip commit; zero when absent
-	Labels         []Label
+	Mergeable            string         // MergeableState: "MERGEABLE" | "CONFLICTING" | "UNKNOWN" | ""
+	HeadRefOid           string         // SHA of the PR's current head commit
+	LastCommitAt         time.Time      // committedDate of the PR tip commit; zero when absent
+	LastAuthorBodyEditAt time.Time      // newest PR body edit by pr.Author as a human user; zero when absent
+	Labels               []Label
 }
 
 func (pr PullRequestDetail) HasLabel(name string) bool {

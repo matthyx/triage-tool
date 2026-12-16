@@ -105,22 +105,24 @@ validation, maintainability, review history, evidence, approval criteria, a summ
 and safe execution. These are instructions for the reviewing agent; the triage tool
 does not itself enforce the review policy or provide an execution sandbox.
 
-### Re-reviews on new commits
+### Re-reviews on PR updates
 
 For open, non-conflicting PRs outside `myTeam` (excluding PRs with the `manual-review`
 label, PRs newly added in the current run, and PRs parked in **To Archive**), the tool
-compares the PR's current `headRefOid` against the commit OID of the latest formal
-GitHub review submitted by a member of `myTeam`. When the head commit is newer (or the
-reviewed commit OID is missing after a force-push), it searches Multica for the matching
-non-cancelled ticket titled `<repo> <number>` (including `done` tickets, since GitHub is
-the source of truth) and posts `"check again"` if:
+checks the PR against the latest formal GitHub review submitted by a member of `myTeam`.
+A re-review is triggered when either:
+
+- the PR's current `headRefOid` differs from that review's commit OID (new commits pushed, or reviewed commit missing after a force-push); or
+- the latest formal `myTeam` review was not `APPROVED`, and the PR author subsequently edited the PR description or posted a comment/reply after the latest `myTeam` activity.
+
+When triggered, it searches Multica for the matching non-cancelled ticket titled `<repo> <number>` (including `done` tickets, since GitHub is the source of truth) and posts `"check again"` if:
 
 - the ticket is not in `todo`, `in_progress`, or `backlog`;
-- the ticket does not already record `triage_last_rereview_sha` for the current head SHA;
+- the ticket does not already record `triage_last_rereview_sha` for the current trigger key (`<headRefOid>` for new commits, or `<headRefOid>@<timestamp>` for description edits / author comments);
 - no Multica agent run is currently active on the ticket; and
-- no agent comment on the ticket already mentions the current head SHA.
+- no agent comment on the ticket already covers the trigger (mentions `headRefOid` for new commits, or was posted after the author's update for description edits / comments).
 
-Comments use `--idempotency-key triage-rereview-<headRefOid>` and record `triage_last_rereview_sha` in ticket metadata so repeated runs do not re-trigger for the same commit.
+Comments use `--idempotency-key triage-rereview-<key>` and record `triage_last_rereview_sha` in ticket metadata so repeated runs do not re-trigger for the same update.
 
 ## Environment variables
 

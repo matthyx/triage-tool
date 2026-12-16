@@ -170,23 +170,85 @@ func latestTeamReview(events []CommentEvent, team []string) (CommentEvent, bool)
 	return latest, found
 }
 
+type reReviewTrigger struct {
+	Reason           string    // "new-commit", "description-edited", or "author-comment"
+	Key              string    // dedupe/idempotency key: headSHA for new-commit, "<headSHA>@<RFC3339>" otherwise
+	LastReviewCommit string    // latest team formal review's commit OID
+	ActivityAt       time.Time // non-zero for description-edited / author-comment
+}
+
+// latestTeamActivityAt returns the newest timestamp across all non-bot reviews
+// and comments authored by a member of team.
+func latestTeamActivityAt(events []CommentEvent, team []string) time.Time {
+	var latest time.Time
+	for _, e := range events {
+		if e.IsBot || isBotLogin(e.Login) || !slices.Contains(team, e.Login) {
+			continue
+		}
+		if e.At.After(latest) {
+			latest = e.At
+		}
+	}
+	return latest
+}
+
 // skipMulticaReview reports whether automated Multica ticket creation and
 // re-reviews should be skipped for pr.
 func skipMulticaReview(pr PullRequestDetail, team []string) bool {
 	return slices.Contains(team, pr.Author) || pr.HasLabel(labelManualReview)
 }
 
-// needsReReview reports whether pr has new commits since the team's latest
-// formal GitHub review, returning the last reviewed commit SHA.
-func needsReReview(pr PullRequestDetail, team []string) (lastReviewCommit string, ok bool) {
+// needsReReview reports whether pr has new commits or post-review author
+// updates (description edits or comments after a non-approved team review).
+func needsReReview(pr PullRequestDetail, team []string) (reReviewTrigger, bool) {
 	if skipMulticaReview(pr, team) || pr.Mergeable == mergeableConflicting || pr.HeadRefOid == "" {
-		return "", false
+		return reReviewTrigger{}, false
 	}
 	lastRev, found := latestTeamReview(pr.Conversation, team)
-	if !found || lastRev.CommitOID == pr.HeadRefOid {
-		return "", false
+	if !found {
+		return reReviewTrigger{}, false
 	}
-	return lastRev.CommitOID, true
+	if lastRev.CommitOID != pr.HeadRefOid {
+		return reReviewTrigger{
+			Reason:           "new-commit",
+			Key:              pr.HeadRefOid,
+			LastReviewCommit: lastRev.CommitOID,
+		}, true
+	}
+	if lastRev.State == reviewApproved {
+		return reReviewTrigger{}, false
+	}
+
+	since := lastRev.At
+	if teamAt := latestTeamActivityAt(pr.Conversation, team); teamAt.After(since) {
+		since = teamAt
+	}
+
+	var activityAt time.Time
+	var reason string
+	if !pr.LastAuthorBodyEditAt.IsZero() && pr.LastAuthorBodyEditAt.After(since) {
+		activityAt = pr.LastAuthorBodyEditAt
+		reason = "description-edited"
+	}
+	for _, e := range pr.Conversation {
+		if e.IsBot || isBotLogin(e.Login) || pr.Author == "" || e.Login != pr.Author || !e.At.After(since) {
+			continue
+		}
+		if reason == "" || !e.At.Before(activityAt) {
+			activityAt = e.At
+			reason = "author-comment"
+		}
+	}
+	if reason == "" {
+		return reReviewTrigger{}, false
+	}
+
+	return reReviewTrigger{
+		Reason:           reason,
+		Key:              fmt.Sprintf("%s@%s", pr.HeadRefOid, activityAt.UTC().Format(time.RFC3339)),
+		LastReviewCommit: lastRev.CommitOID,
+		ActivityAt:       activityAt,
+	}, true
 }
 
 // selectMatchingMulticaIssue picks the best non-cancelled ticket whose title
@@ -257,6 +319,22 @@ func agentCommentMentionsSHA(comments []multicaComment, headSHA string) bool {
 		}
 	}
 	return false
+}
+
+func agentCommentAfter(comments []multicaComment, since time.Time) bool {
+	for _, c := range comments {
+		if c.AuthorType == "agent" && c.CreatedAt.After(since) {
+			return true
+		}
+	}
+	return false
+}
+
+func agentAlreadyChecked(comments []multicaComment, headSHA string, trigger reReviewTrigger) bool {
+	if !trigger.ActivityAt.IsZero() {
+		return agentCommentAfter(comments, trigger.ActivityAt)
+	}
+	return agentCommentMentionsSHA(comments, headSHA)
 }
 
 func shortSHA(sha string) string {

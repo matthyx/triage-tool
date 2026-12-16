@@ -94,7 +94,7 @@ func TestNeedsReReview(t *testing.T) {
 		name        string
 		pr          PullRequestDetail
 		wantOK      bool
-		wantLastSHA string
+		wantTrigger reReviewTrigger
 	}{
 		{
 			name: "team review on old SHA and new head SHA triggers",
@@ -106,10 +106,10 @@ func TestNeedsReReview(t *testing.T) {
 				},
 			},
 			wantOK:      true,
-			wantLastSHA: oldSHA,
+			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, LastReviewCommit: oldSHA},
 		},
 		{
-			name: "team review already on head SHA does not trigger",
+			name: "team review already on head SHA with no post-review activity does not trigger",
 			pr: PullRequestDetail{
 				Author:     "author",
 				HeadRefOid: newSHA,
@@ -130,7 +130,7 @@ func TestNeedsReReview(t *testing.T) {
 				},
 			},
 			wantOK:      true,
-			wantLastSHA: oldSHA,
+			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, LastReviewCommit: oldSHA},
 		},
 		{
 			name: "author inline reply review on new head SHA does not mask old team review",
@@ -143,7 +143,7 @@ func TestNeedsReReview(t *testing.T) {
 				},
 			},
 			wantOK:      true,
-			wantLastSHA: oldSHA,
+			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, LastReviewCommit: oldSHA},
 		},
 		{
 			name: "comment-only team interaction without formal review does not trigger",
@@ -167,7 +167,7 @@ func TestNeedsReReview(t *testing.T) {
 				},
 			},
 			wantOK:      true,
-			wantLastSHA: oldSHA,
+			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, LastReviewCommit: oldSHA},
 		},
 		{
 			name: "conflicting PR is skipped",
@@ -214,7 +214,7 @@ func TestNeedsReReview(t *testing.T) {
 				},
 			},
 			wantOK:      true,
-			wantLastSHA: "",
+			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, LastReviewCommit: ""},
 		},
 		{
 			name: "newest team review matches head SHA even if earlier team review was old",
@@ -228,13 +228,140 @@ func TestNeedsReReview(t *testing.T) {
 			},
 			wantOK: false,
 		},
+		{
+			name: "author description edit after CHANGES_REQUESTED on same commit triggers",
+			pr: PullRequestDetail{
+				Author:               "author",
+				HeadRefOid:           newSHA,
+				LastAuthorBodyEditAt: base.Add(time.Hour),
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, newSHA),
+				},
+			},
+			wantOK: true,
+			wantTrigger: reReviewTrigger{
+				Reason:           "description-edited",
+				Key:              newSHA + "@" + base.Add(time.Hour).UTC().Format(time.RFC3339),
+				LastReviewCommit: newSHA,
+				ActivityAt:       base.Add(time.Hour),
+			},
+		},
+		{
+			name: "author comment after CHANGES_REQUESTED on same commit triggers",
+			pr: PullRequestDetail{
+				Author:     "author",
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, newSHA),
+					at(base.Add(time.Hour), "author"),
+				},
+			},
+			wantOK: true,
+			wantTrigger: reReviewTrigger{
+				Reason:           "author-comment",
+				Key:              newSHA + "@" + base.Add(time.Hour).UTC().Format(time.RFC3339),
+				LastReviewCommit: newSHA,
+				ActivityAt:       base.Add(time.Hour),
+			},
+		},
+		{
+			name: "author inline review reply after CHANGES_REQUESTED on same commit triggers",
+			pr: PullRequestDetail{
+				Author:     "author",
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, newSHA),
+					rev(base.Add(2*time.Hour), "author", "COMMENTED", newSHA),
+				},
+			},
+			wantOK: true,
+			wantTrigger: reReviewTrigger{
+				Reason:           "author-comment",
+				Key:              newSHA + "@" + base.Add(2*time.Hour).UTC().Format(time.RFC3339),
+				LastReviewCommit: newSHA,
+				ActivityAt:       base.Add(2 * time.Hour),
+			},
+		},
+		{
+			name: "description edit followed by later author comment picks newer author-comment",
+			pr: PullRequestDetail{
+				Author:               "author",
+				HeadRefOid:           newSHA,
+				LastAuthorBodyEditAt: base.Add(time.Hour),
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, newSHA),
+					at(base.Add(time.Hour+3*time.Second), "author"),
+				},
+			},
+			wantOK: true,
+			wantTrigger: reReviewTrigger{
+				Reason:           "author-comment",
+				Key:              newSHA + "@" + base.Add(time.Hour+3*time.Second).UTC().Format(time.RFC3339),
+				LastReviewCommit: newSHA,
+				ActivityAt:       base.Add(time.Hour + 3*time.Second),
+			},
+		},
+		{
+			name: "author comment and edit after APPROVED on same commit do not trigger",
+			pr: PullRequestDetail{
+				Author:               "author",
+				HeadRefOid:           newSHA,
+				LastAuthorBodyEditAt: base.Add(time.Hour),
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewApproved, newSHA),
+					at(base.Add(2*time.Hour), "author"),
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "author comment and edit followed by newer team comment do not trigger",
+			pr: PullRequestDetail{
+				Author:               "author",
+				HeadRefOid:           newSHA,
+				LastAuthorBodyEditAt: base.Add(time.Hour),
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, newSHA),
+					at(base.Add(2*time.Hour), "author"),
+					at(base.Add(3*time.Hour), "entlein"),
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "bot comment after CHANGES_REQUESTED on same commit does not trigger",
+			pr: PullRequestDetail{
+				Author:     "author",
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, newSHA),
+					botAt(base.Add(time.Hour), "coderabbitai"),
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "third-party human comment after CHANGES_REQUESTED on same commit does not trigger",
+			pr: PullRequestDetail{
+				Author:     "author",
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, newSHA),
+					at(base.Add(time.Hour), "thirdparty"),
+				},
+			},
+			wantOK: false,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			gotSHA, gotOK := needsReReview(tc.pr, myTeam)
-			if gotOK != tc.wantOK || gotSHA != tc.wantLastSHA {
-				t.Errorf("needsReReview() = (%q, %v), want (%q, %v)", gotSHA, gotOK, tc.wantLastSHA, tc.wantOK)
+			gotTrigger, gotOK := needsReReview(tc.pr, myTeam)
+			if gotOK != tc.wantOK || gotTrigger.Reason != tc.wantTrigger.Reason ||
+				gotTrigger.Key != tc.wantTrigger.Key ||
+				gotTrigger.LastReviewCommit != tc.wantTrigger.LastReviewCommit ||
+				!gotTrigger.ActivityAt.Equal(tc.wantTrigger.ActivityAt) {
+				t.Errorf("needsReReview() = (%+v, %v), want (%+v, %v)", gotTrigger, gotOK, tc.wantTrigger, tc.wantOK)
 			}
 		})
 	}
@@ -316,6 +443,64 @@ func TestAgentCommentMentionsSHA(t *testing.T) {
 	}
 	if agentCommentMentionsSHA([]multicaComment{{AuthorType: "agent", Content: "abc123"}}, "abc123") {
 		t.Error("expected SHA shorter than 7 chars to return false")
+	}
+}
+
+func TestAgentAlreadyChecked(t *testing.T) {
+	headSHA := "de265a750e6f51f6b580774a7d20d9cf362b5e35"
+	activityAt := signalBase
+	nonCodeTrigger := reReviewTrigger{
+		Reason:     "author-comment",
+		Key:        headSHA + "@" + activityAt.UTC().Format(time.RFC3339),
+		ActivityAt: activityAt,
+	}
+
+	tests := []struct {
+		name     string
+		trigger  reReviewTrigger
+		comments []multicaComment
+		want     bool
+	}{
+		{
+			name:    "non-code trigger ignores older agent comment mentioning same headSHA",
+			trigger: nonCodeTrigger,
+			comments: []multicaComment{
+				{AuthorType: "agent", Content: "Reviewed at " + headSHA, CreatedAt: activityAt.Add(-24 * time.Hour)},
+			},
+			want: false,
+		},
+		{
+			name:    "non-code trigger ignores member comment after activityAt",
+			trigger: nonCodeTrigger,
+			comments: []multicaComment{
+				{AuthorType: "member", Content: "looks updated", CreatedAt: activityAt.Add(time.Minute)},
+			},
+			want: false,
+		},
+		{
+			name:    "non-code trigger matches agent comment after activityAt",
+			trigger: nonCodeTrigger,
+			comments: []multicaComment{
+				{AuthorType: "agent", Content: "Re-reviewed description and proof.", CreatedAt: activityAt.Add(time.Minute)},
+			},
+			want: true,
+		},
+		{
+			name:    "new-commit trigger still checks SHA mention",
+			trigger: reReviewTrigger{Reason: "new-commit", Key: headSHA},
+			comments: []multicaComment{
+				{AuthorType: "agent", Content: "Reviewed at " + headSHA[:8], CreatedAt: activityAt.Add(-time.Hour)},
+			},
+			want: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := agentAlreadyChecked(tc.comments, headSHA, tc.trigger); got != tc.want {
+				t.Errorf("agentAlreadyChecked() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

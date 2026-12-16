@@ -603,7 +603,7 @@ const (
 	reReviewOutcomeCount
 )
 
-func reReviewPR(ctx context.Context, multica MulticaClient, pr PullRequestDetail, lastReviewCommit, repoName, prNumber string, dryRun bool) reReviewOutcome {
+func reReviewPR(ctx context.Context, multica MulticaClient, pr PullRequestDetail, trigger reReviewTrigger, repoName, prNumber string, dryRun bool) reReviewOutcome {
 	expectedTitle := fmt.Sprintf("%s %s", repoName, prNumber)
 	issues, err := multica.SearchIssues(ctx, expectedTitle)
 	if err != nil {
@@ -622,7 +622,7 @@ func reReviewPR(ctx context.Context, multica MulticaClient, pr PullRequestDetail
 		return reReviewSkippedStatus
 	}
 
-	if lastSHA, ok := issue.Metadata[multicaReReviewMetaKey].(string); ok && lastSHA == pr.HeadRefOid {
+	if lastKey, ok := issue.Metadata[multicaReReviewMetaKey].(string); ok && lastKey == trigger.Key {
 		return reReviewAlreadyRequested
 	}
 
@@ -642,34 +642,38 @@ func reReviewPR(ctx context.Context, multica MulticaClient, pr PullRequestDetail
 		fmt.Printf("error listing multica comments for %s (%s): %v\n", ticketRef, pr.URL, err)
 		return reReviewError
 	}
-	if agentCommentMentionsSHA(comments, pr.HeadRefOid) {
+	if agentAlreadyChecked(comments, pr.HeadRefOid, trigger) {
 		if !dryRun {
-			if err := multica.SetMetadata(ctx, issue.ID, multicaReReviewMetaKey, pr.HeadRefOid); err != nil {
+			if err := multica.SetMetadata(ctx, issue.ID, multicaReReviewMetaKey, trigger.Key); err != nil {
 				fmt.Printf("warning: failed to backfill multica metadata for %s (%s): %v\n", ticketRef, pr.URL, err)
 			}
 		}
 		return reReviewAlreadyRequested
 	}
 
-	shortHead := shortSHA(pr.HeadRefOid)
-	shortRev := cmp.Or(shortSHA(lastReviewCommit), "unknown")
+	var detail string
+	if trigger.ActivityAt.IsZero() {
+		detail = fmt.Sprintf("head %s, last review %s", shortSHA(pr.HeadRefOid), cmp.Or(shortSHA(trigger.LastReviewCommit), "unknown"))
+	} else {
+		detail = fmt.Sprintf("%s at %s on head %s", trigger.Reason, trigger.ActivityAt.UTC().Format(time.RFC3339), shortSHA(pr.HeadRefOid))
+	}
 
 	if dryRun {
-		fmt.Printf("would comment %q on multica issue %s for pr %s (head %s, last review %s)\n",
-			multicaReReviewComment, ticketRef, pr.URL, shortHead, shortRev)
+		fmt.Printf("would comment %q on multica issue %s for pr %s (%s)\n",
+			multicaReReviewComment, ticketRef, pr.URL, detail)
 		return reReviewWouldComment
 	}
 
-	if err := multica.AddComment(ctx, issue.ID, multicaReReviewComment, "triage-rereview-"+pr.HeadRefOid); err != nil {
+	if err := multica.AddComment(ctx, issue.ID, multicaReReviewComment, "triage-rereview-"+trigger.Key); err != nil {
 		fmt.Printf("error commenting on multica issue %s for pr %s: %v\n", ticketRef, pr.URL, err)
 		return reReviewError
 	}
-	if err := multica.SetMetadata(ctx, issue.ID, multicaReReviewMetaKey, pr.HeadRefOid); err != nil {
+	if err := multica.SetMetadata(ctx, issue.ID, multicaReReviewMetaKey, trigger.Key); err != nil {
 		fmt.Printf("warning: failed to set multica metadata for %s (%s): %v\n", ticketRef, pr.URL, err)
 	}
 
-	fmt.Printf("commented %q on multica issue %s for pr %s (head %s, last review %s)\n",
-		multicaReReviewComment, ticketRef, pr.URL, shortHead, shortRev)
+	fmt.Printf("commented %q on multica issue %s for pr %s (%s)\n",
+		multicaReReviewComment, ticketRef, pr.URL, detail)
 	return reReviewCommented
 }
 
@@ -697,7 +701,7 @@ func triggerReReviews(ctx context.Context, multica MulticaClient, allPRDetails m
 			continue
 		}
 		pr := allPRDetails[url]
-		lastReviewCommit, ok := needsReReview(pr, myTeam)
+		trigger, ok := needsReReview(pr, myTeam)
 		if !ok {
 			continue
 		}
@@ -708,7 +712,7 @@ func triggerReReviews(ctx context.Context, multica MulticaClient, allPRDetails m
 
 		candidates++
 		wp.Submit(func() {
-			counts[reReviewPR(ctx, multica, pr, lastReviewCommit, repoName, prNumber, dryRun)].Add(1)
+			counts[reReviewPR(ctx, multica, pr, trigger, repoName, prNumber, dryRun)].Add(1)
 		})
 	}
 	wp.StopWait()

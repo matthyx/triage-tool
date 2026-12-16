@@ -557,6 +557,11 @@ func TestRealGHClient_GetIssuesAndPulls(t *testing.T) {
 												{"submittedAt": null, "state": "PENDING", "author": {"login": "matthyx", "__typename": "User"}, "commit": {"oid": "pendingsha"}},
 												{"submittedAt": "2026-12-14T09:15:00Z", "state": "COMMENTED", "author": {"login": "coderabbitai", "__typename": "Bot"}, "commit": {"oid": "botrevsha123"}},
 												{"submittedAt": "2026-12-14T09:45:00Z", "state": "CHANGES_REQUESTED", "author": {"login": "matthyx", "__typename": "User"}, "commit": null}
+											]},
+											"userContentEdits": {"nodes": [
+												{"editedAt": "2026-12-14T09:55:00Z", "editor": {"login": "coderabbitai", "__typename": "Bot"}},
+												{"editedAt": "2026-12-14T09:50:00Z", "editor": {"login": "alice", "__typename": "User"}},
+												{"editedAt": "2026-12-14T09:10:00Z", "editor": {"login": "alice", "__typename": "User"}}
 											]}
 										}
 									],
@@ -661,11 +666,13 @@ func TestRealGHClient_GetIssuesAndPulls(t *testing.T) {
 
 		p0 := pulls[0]
 		wantCommitAt := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
+		wantBodyEditAt := time.Date(2026, 12, 14, 9, 50, 0, 0, time.UTC)
 		if p0.Repository != "kubescape/kubescape" ||
 			p0.Author != "alice" ||
 			p0.CIState != "SUCCESS" ||
 			p0.HeadRefOid != "headsha1234567890" ||
 			!p0.LastCommitAt.Equal(wantCommitAt) ||
+			!p0.LastAuthorBodyEditAt.Equal(wantBodyEditAt) ||
 			!slices.Equal(p0.Labels, []Label{{ID: "lbl-1", Name: "needs-rebase"}}) {
 			t.Errorf("unexpected PR[0] fields: %+v", p0)
 		}
