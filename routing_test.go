@@ -209,21 +209,21 @@ func TestRouteTarget(t *testing.T) {
 			wantTarget: statusWaitingOnAuthor, wantReason: reasonLastCommenter,
 		},
 		{
-			name: "own PR is unconditionally routed to WIP",
+			name: "own PR follows standard conflict and last-commenter precedence",
 			pr: PullRequestDetail{Author: "matthyx", Conversation: needsReviewerConv,
 				ReviewDecision: reviewChangesRequested, Mergeable: mergeableConflicting},
-			wantTarget: statusWIP, wantReason: reasonOwnPR,
+			wantTarget: statusWaitingOnAuthor, wantReason: reasonMergeConflict,
 		},
 		{
-			name:       "own PR with no conversation is unconditionally routed to WIP",
+			name:       "own PR with no conversation is not routed",
 			pr:         PullRequestDetail{Author: "matthyx"},
-			wantTarget: statusWIP, wantReason: reasonOwnPR,
+			wantTarget: "", wantReason: "",
 		},
 		{
-			name:       "own PR by another team member is unconditionally routed to WIP",
+			name:       "own PR by another team member follows last-commenter",
 			pr:         PullRequestDetail{Author: "alice", Conversation: needsReviewerConv},
 			team:       []string{"matthyx", "alice"},
-			wantTarget: statusWIP, wantReason: reasonOwnPR,
+			wantTarget: statusNeedsReviewer, wantReason: reasonLastCommenter,
 		},
 		{
 			name:       "draft PR is routed by last-commenter",

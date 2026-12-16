@@ -71,7 +71,7 @@ func TestRun(t *testing.T) {
 		},
 	}
 
-	Run(ctx, mockClient)
+	Run(ctx, mockClient, &MockMulticaClient{})
 
 	if addedByProject["project-"+bugTrackingBoard] != 1 {
 		t.Errorf("expected 1 added issue, got %d", addedByProject["project-"+bugTrackingBoard])
@@ -136,7 +136,7 @@ func TestArchiveClosedItems(t *testing.T) {
 		},
 	}
 
-	Run(ctx, mockClient)
+	Run(ctx, mockClient, &MockMulticaClient{})
 
 	want := []fieldUpdate{
 		{"project-" + bugTrackingBoard, "bug-1", "field-123", "option-123"},
@@ -156,7 +156,7 @@ func TestRunRoutesPRsByLastCommenter(t *testing.T) {
 	ctx := t.Context()
 	f := newRoutingFixture()
 
-	out := captureOutput(t, func() { Run(ctx, f.client()) })
+	out := captureOutput(t, func() { Run(ctx, f.client(), &MockMulticaClient{}) })
 
 	want := []fieldUpdate{
 		{"project-" + prTrackingBoard, "pr-1", "field-123", "option-waiting"},
@@ -164,7 +164,7 @@ func TestRunRoutesPRsByLastCommenter(t *testing.T) {
 		{"project-" + prTrackingBoard, "pr-4", "field-123", "option-archive"},
 		{"project-" + prTrackingBoard, "pr-7", "field-123", "option-waiting"},
 		{"project-" + prTrackingBoard, "pr-8", "field-123", "option-waiting"},
-		{"project-" + prTrackingBoard, "pr-9", "field-123", "option-wip"},
+		{"project-" + prTrackingBoard, "pr-9", "field-123", "option-waiting"},
 		{"project-" + prTrackingBoard, "pr-10", "field-123", "option-waiting"},
 	}
 	got := f.recorded()
@@ -201,7 +201,7 @@ func TestRunRoutingDryRun(t *testing.T) {
 	ctx := t.Context()
 	f := newRoutingFixture()
 
-	out := captureOutput(t, func() { Run(ctx, f.client()) })
+	out := captureOutput(t, func() { Run(ctx, f.client(), &MockMulticaClient{}) })
 
 	if routed := f.routingUpdates(); len(routed) != 0 {
 		t.Errorf("dry run must issue no routing mutations, got %+v", routed)
@@ -226,13 +226,6 @@ func TestRunRoutingDisabledOnMisconfiguredBoard(t *testing.T) {
 			name: "missing Needs Reviewer option",
 			mutate: func(f *routingFixture) {
 				delete(f.options, statusNeedsReviewer)
-			},
-			wantLog: "routing disabled: board is missing",
-		},
-		{
-			name: "missing WIP option",
-			mutate: func(f *routingFixture) {
-				delete(f.options, statusWIP)
 			},
 			wantLog: "routing disabled: board is missing",
 		},
@@ -269,7 +262,7 @@ func TestRunRoutingDisabledOnMisconfiguredBoard(t *testing.T) {
 			f := newRoutingFixture()
 			tc.mutate(f)
 
-			out := captureOutput(t, func() { Run(t.Context(), f.client()) })
+			out := captureOutput(t, func() { Run(t.Context(), f.client(), &MockMulticaClient{}) })
 
 			if routed := f.routingUpdates(); len(routed) != 0 {
 				t.Errorf("expected zero routing mutations, got %+v", routed)
@@ -286,7 +279,7 @@ func TestRunRoutesPRsBySignals(t *testing.T) {
 	f := newRoutingFixture()
 	signalExtras(f)
 
-	out := captureOutput(t, func() { Run(ctx, f.client()) })
+	out := captureOutput(t, func() { Run(ctx, f.client(), &MockMulticaClient{}) })
 
 	proj := "project-" + prTrackingBoard
 	want := []fieldUpdate{
@@ -296,7 +289,7 @@ func TestRunRoutesPRsBySignals(t *testing.T) {
 		{proj, "pr-4", "field-123", "option-archive"},
 		{proj, "pr-7", "field-123", "option-waiting"},
 		{proj, "pr-8", "field-123", "option-waiting"},
-		{proj, "pr-9", "field-123", "option-wip"},
+		{proj, "pr-9", "field-123", "option-waiting"},
 		{proj, "pr-10", "field-123", "option-waiting"},
 		// The six extras that produce a move.
 		{proj, "pr-11", "field-123", "option-waiting"},
@@ -367,16 +360,16 @@ func TestRunRoutesApprovedAndDraftAndOwnPRs(t *testing.T) {
 	ctx := t.Context()
 	f := newRoutingFixture()
 
-	out := captureOutput(t, func() { Run(ctx, f.client()) })
+	out := captureOutput(t, func() { Run(ctx, f.client(), &MockMulticaClient{}) })
 
 	proj := "project-" + prTrackingBoard
 	// pr-7 (APPROVED) is routed to Waiting on Author
 	// pr-8 (Draft) is routed to Waiting on Author
-	// pr-9 (Author: matthyx) is routed to WIP
+	// pr-9 (Author: matthyx, last speaker matthyx) is routed to Waiting on Author
 	want := []fieldUpdate{
 		{proj, "pr-7", "field-123", "option-waiting"},
 		{proj, "pr-8", "field-123", "option-waiting"},
-		{proj, "pr-9", "field-123", "option-wip"},
+		{proj, "pr-9", "field-123", "option-waiting"},
 	}
 	got := f.recorded()
 	for _, w := range want {
@@ -391,8 +384,8 @@ func TestRunRoutesApprovedAndDraftAndOwnPRs(t *testing.T) {
 	if !strings.Contains(out, `moved pr `+prURL(8)+` from "(none)" to "Waiting on Author" (last-commenter)`) {
 		t.Errorf("expected pr/8 (draft) to be routed, got:\n%s", out)
 	}
-	if !strings.Contains(out, `moved pr `+prURL(9)+` from "(none)" to "WIP" (own-pr)`) {
-		t.Errorf("expected pr/9 (own pr) to be routed to WIP, got:\n%s", out)
+	if !strings.Contains(out, `moved pr `+prURL(9)+` from "(none)" to "Waiting on Author" (last-commenter)`) {
+		t.Errorf("expected pr/9 (own pr) to be routed to Waiting on Author, got:\n%s", out)
 	}
 }
 
@@ -402,18 +395,18 @@ func TestUntrackedPRRoutingAndMultica(t *testing.T) {
 	var multicaCreated []string
 	var updates []fieldUpdate
 
-	orig := createMulticaIssue
-	defer func() { createMulticaIssue = orig }()
-
-	createMulticaIssue = func(ctx context.Context, repoName, prNumber, fullURL string) error {
-		mu.Lock()
-		defer mu.Unlock()
-		multicaCreated = append(multicaCreated, fullURL)
-		return nil
+	mockMultica := &MockMulticaClient{
+		CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			multicaCreated = append(multicaCreated, fullURL)
+			return nil
+		},
 	}
 
 	teamPRURL := "https://github.com/kubescape/node-agent/pull/936"
 	externalPRURL := "https://github.com/kubescape/node-agent/pull/937"
+	manualPRURL := "https://github.com/kubescape/node-agent/pull/938"
 
 	mockClient := &MockGHClient{
 		GetRepositoriesFunc: func(ctx context.Context, owner string, limit int) ([]string, error) {
@@ -432,6 +425,13 @@ func TestUntrackedPRRoutingAndMultica(t *testing.T) {
 					Title:      "External PR",
 					Repository: repo,
 					Author:     "external-user",
+				},
+				{
+					URL:        manualPRURL,
+					Title:      "Manual Review PR",
+					Repository: repo,
+					Author:     "external-user",
+					Labels:     []Label{{Name: labelManualReview}},
 				},
 			}, nil
 		},
@@ -464,28 +464,25 @@ func TestUntrackedPRRoutingAndMultica(t *testing.T) {
 		},
 	}
 
-	out := captureOutput(t, func() { Run(ctx, mockClient) })
+	out := captureOutput(t, func() { Run(ctx, mockClient, mockMultica) })
 
-	// Check multica issue creation: only external PR should trigger multica
+	// Check multica issue creation: only external PR without manual-review should trigger multica
 	if slices.Contains(multicaCreated, teamPRURL) {
 		t.Errorf("team PR %s should not have created a multica issue", teamPRURL)
+	}
+	if slices.Contains(multicaCreated, manualPRURL) {
+		t.Errorf("manual-review PR %s should not have created a multica issue", manualPRURL)
 	}
 	if !slices.Contains(multicaCreated, externalPRURL) {
 		t.Errorf("external PR %s should have created a multica issue", externalPRURL)
 	}
+	if !strings.Contains(out, "added pr "+manualPRURL) {
+		t.Errorf("manual-review PR %s should still be added to the PR board, got:\n%s", manualPRURL, out)
+	}
 
-	// Check routing: newly added team PR must be moved to WIP
-	wantWIPUpdate := fieldUpdate{
-		projectID: "project-" + prTrackingBoard,
-		itemID:    "item-content-" + teamPRURL,
-		fieldID:   "field-123",
-		optionID:  "option-wip",
-	}
-	if !slices.Contains(updates, wantWIPUpdate) {
-		t.Errorf("missing expected WIP update %+v, got %+v", wantWIPUpdate, updates)
-	}
-	if !strings.Contains(out, "moved pr "+teamPRURL+` from "(none)" to "WIP" (own-pr)`) {
-		t.Errorf("expected output to mention moving team PR to WIP, got:\n%s", out)
+	// Check routing: team PR without conversation must produce no routing update
+	if len(updates) != 0 {
+		t.Errorf("expected no routing updates when conversation is empty, got %+v", updates)
 	}
 }
 
@@ -510,7 +507,7 @@ func TestRunBoardFetchError(t *testing.T) {
 		}
 	}()
 
-	Run(ctx, mockClient)
+	Run(ctx, mockClient, &MockMulticaClient{})
 }
 
 func TestWorkerPoolSize(t *testing.T) {
@@ -616,7 +613,7 @@ func TestRunEmptiesToArchiveColumns(t *testing.T) {
 		},
 	}
 
-	out := captureOutput(t, func() { Run(ctx, mockClient) })
+	out := captureOutput(t, func() { Run(ctx, mockClient, &MockMulticaClient{}) })
 
 	wantArchived := []struct{ projectID, itemID string }{
 		{"project-" + bugTrackingBoard, "bug-1"},
@@ -757,4 +754,269 @@ func TestArchiveClosedItems_MoveFailureNotArchived(t *testing.T) {
 	if !strings.Contains(out, "archived: 1 issues, 0 prs") {
 		t.Errorf("expected summary 'archived: 1 issues, 0 prs', got:\n%s", out)
 	}
+}
+
+func TestTriggerReReviews(t *testing.T) {
+	base := signalBase
+	oldSHA := "aaaaaaa111111111111111111111111111111111"
+	newSHA1 := "bbbbbbb111111111111111111111111111111111"
+	newSHA2 := "ccccccc222222222222222222222222222222222"
+	newSHA3 := "ddddddd333333333333333333333333333333333"
+	newSHA4 := "eeeeeee444444444444444444444444444444444"
+	newSHA5 := "fffffff555555555555555555555555555555555"
+	newSHA6 := "1234567890abcdef1234567890abcdef12345678"
+	newSHA7 := "9999999777777777777777777777777777777777"
+	newSHA8 := "8888888888888888888888888888888888888888"
+
+	mockMultica := func(onAdd func(issueID, content, key string), onMeta func(issueID, key, val string), onRuns, onComments func(string)) *MockMulticaClient {
+		issuesByTitle := map[string][]multicaIssue{
+			"repo1 1": {{ID: "iss-1", Identifier: "KUB-1", Title: "repo1 1", Status: "in_review"}},
+			"repo1 2": {{ID: "iss-2", Identifier: "KUB-2", Title: "repo1 2", Status: "done"}},
+			"repo1 3": {{ID: "iss-3", Identifier: "KUB-3", Title: "repo1 3", Status: "in_review", Metadata: map[string]any{multicaReReviewMetaKey: newSHA3}}},
+			"repo1 4": {{ID: "iss-4", Identifier: "KUB-4", Title: "repo1 4", Status: "in_review"}},
+			"repo1 5": {{ID: "iss-5", Identifier: "KUB-5", Title: "repo1 5", Status: "in_review"}},
+			"repo1 6": {{ID: "iss-6", Identifier: "KUB-6", Title: "repo1 6", Status: "in_progress"}},
+			"repo1 7": {{ID: "iss-7", Identifier: "KUB-7", Title: "repo1 7", Status: "todo"}},
+			"repo1 8": {{ID: "iss-8", Identifier: "KUB-8", Title: "repo1 8", Status: "backlog"}},
+		}
+
+		return &MockMulticaClient{
+			SearchIssuesFunc: func(ctx context.Context, query string) ([]multicaIssue, error) {
+				return issuesByTitle[query], nil
+			},
+			HasActiveRunsFunc: func(ctx context.Context, issueID string) (bool, error) {
+				if onRuns != nil {
+					onRuns(issueID)
+				}
+				return issueID == "iss-4", nil
+			},
+			ListCommentsFunc: func(ctx context.Context, issueID string) ([]multicaComment, error) {
+				if onComments != nil {
+					onComments(issueID)
+				}
+				if issueID == "iss-5" {
+					return []multicaComment{{AuthorType: "agent", Content: "Rechecked at `" + newSHA5[:8] + "`"}}, nil
+				}
+				return nil, nil
+			},
+			AddCommentFunc: func(ctx context.Context, issueID, content, idempotencyKey string) error {
+				if onAdd != nil {
+					onAdd(issueID, content, idempotencyKey)
+				}
+				return nil
+			},
+			SetMetadataFunc: func(ctx context.Context, issueID, key, value string) error {
+				if onMeta != nil {
+					onMeta(issueID, key, value)
+				}
+				return nil
+			},
+		}
+	}
+
+	makePR := func(n int, headSHA string) PullRequestDetail {
+		return PullRequestDetail{
+			URL:        prURL(n),
+			Author:     "external",
+			HeadRefOid: headSHA,
+			Conversation: []CommentEvent{
+				{Login: "matthyx", At: base, State: reviewChangesRequested, CommitOID: oldSHA},
+			},
+		}
+	}
+
+	allPRs := map[string]PullRequestDetail{
+		prURL(1):  makePR(1, newSHA1), // in_review -> comment
+		prURL(2):  makePR(2, newSHA2), // done -> still comment
+		prURL(3):  makePR(3, newSHA3), // metadata matches -> skip before runs/comments
+		prURL(4):  makePR(4, newSHA4), // active run -> skip
+		prURL(5):  makePR(5, newSHA5), // agent comment mentions SHA -> skip + backfill metadata
+		prURL(6):  makePR(6, newSHA6), // in_progress -> skipped-status
+		prURL(7):  makePR(7, newSHA7), // todo -> skipped-status
+		prURL(8):  makePR(8, newSHA8), // backlog -> skipped-status
+		prURL(9):  makePR(9, newSHA1), // no ticket -> no-ticket
+		prURL(10): makePR(10, newSHA1), // newly added -> excluded
+		prURL(11): makePR(11, newSHA1), // in To Archive -> excluded
+		prURL(12): func() PullRequestDetail {
+			p := makePR(12, newSHA1)
+			p.Labels = []Label{{Name: labelManualReview}}
+			return p
+		}(), // new commit + manual-review -> skipped-label
+		prURL(13): func() PullRequestDetail {
+			p := makePR(13, oldSHA)
+			p.Labels = []Label{{Name: labelManualReview}}
+			return p
+		}(), // same commit + manual-review -> not counted in skipped-label
+	}
+	prItems := []ProjectItem{
+		{ID: "item-11", URL: prURL(11), StatusName: statusToArchive},
+	}
+	newlyAdded := []string{prURL(10)}
+
+	t.Run("live mode triggers comments and backfills metadata even with routing dry run", func(t *testing.T) {
+		t.Setenv("TRIAGE_ROUTING_DRY_RUN", "1")
+		t.Setenv(multicaReReviewDryRunEnv, "")
+
+		var mu sync.Mutex
+		added := map[string]string{}
+		metas := map[string]string{}
+		var checkedRuns, checkedComments []string
+
+		mc := mockMultica(
+			func(issueID, content, key string) {
+				mu.Lock()
+				defer mu.Unlock()
+				if content != multicaReReviewComment {
+					t.Errorf("unexpected comment content %q", content)
+				}
+				added[issueID] = key
+			},
+			func(issueID, key, val string) {
+				mu.Lock()
+				defer mu.Unlock()
+				if key != multicaReReviewMetaKey {
+					t.Errorf("unexpected metadata key %q", key)
+				}
+				metas[issueID] = val
+			},
+			func(issueID string) {
+				mu.Lock()
+				defer mu.Unlock()
+				checkedRuns = append(checkedRuns, issueID)
+			},
+			func(issueID string) {
+				mu.Lock()
+				defer mu.Unlock()
+				checkedComments = append(checkedComments, issueID)
+			},
+		)
+
+		out := captureOutput(t, func() {
+			triggerReReviews(t.Context(), mc, allPRs, prItems, newlyAdded)
+		})
+
+		wantAdded := map[string]string{
+			"iss-1": "triage-rereview-" + newSHA1,
+			"iss-2": "triage-rereview-" + newSHA2,
+		}
+		if len(added) != len(wantAdded) || added["iss-1"] != wantAdded["iss-1"] || added["iss-2"] != wantAdded["iss-2"] {
+			t.Errorf("added comments = %+v, want %+v", added, wantAdded)
+		}
+
+		wantMetas := map[string]string{
+			"iss-1": newSHA1,
+			"iss-2": newSHA2,
+			"iss-5": newSHA5, // backfilled
+		}
+		if len(metas) != len(wantMetas) || metas["iss-1"] != wantMetas["iss-1"] || metas["iss-2"] != wantMetas["iss-2"] || metas["iss-5"] != wantMetas["iss-5"] {
+			t.Errorf("metadata writes = %+v, want %+v", metas, wantMetas)
+		}
+
+		if slices.Contains(checkedRuns, "iss-3") || slices.Contains(checkedComments, "iss-3") {
+			t.Errorf("iss-3 with matching metadata must skip runs/comments checks, got runs=%v comments=%v", checkedRuns, checkedComments)
+		}
+
+		wantSummary := "rereview: 9 candidates, 2 commented, 2 already-requested, 1 active-run, 1 no-ticket, 3 skipped-status, 0 errors"
+		if !strings.Contains(out, wantSummary) {
+			t.Errorf("expected summary %q in output:\n%s", wantSummary, out)
+		}
+		if !strings.Contains(out, `commented "check again" on multica issue KUB-1 for pr `+prURL(1)) {
+			t.Errorf("expected log for KUB-1, got:\n%s", out)
+		}
+		if !strings.Contains(out, `commented "check again" on multica issue KUB-2 for pr `+prURL(2)) {
+			t.Errorf("expected log for done ticket KUB-2, got:\n%s", out)
+		}
+	})
+
+	t.Run("TRIAGE_REREVIEW_DRY_RUN prevents all writes including backfill", func(t *testing.T) {
+		t.Setenv(multicaReReviewDryRunEnv, "1")
+
+		var writes int
+		mc := mockMultica(
+			func(issueID, content, key string) { writes++ },
+			func(issueID, key, val string) { writes++ },
+			nil,
+			nil,
+		)
+
+		out := captureOutput(t, func() {
+			triggerReReviews(t.Context(), mc, allPRs, prItems, newlyAdded)
+		})
+
+		if writes != 0 {
+			t.Errorf("expected 0 writes in dry run, got %d", writes)
+		}
+		wantSummary := "rereview: 9 candidates, 2 would-comment, 2 already-requested, 1 active-run, 1 no-ticket, 3 skipped-status, 0 errors"
+		if !strings.Contains(out, wantSummary) {
+			t.Errorf("expected dry-run summary %q in output:\n%s", wantSummary, out)
+		}
+		if !strings.Contains(out, `would comment "check again" on multica issue KUB-1 for pr `+prURL(1)) {
+			t.Errorf("expected would-comment log for KUB-1, got:\n%s", out)
+		}
+	})
+
+	t.Run("Run excludes newly added untracked PRs from re-review", func(t *testing.T) {
+		t.Setenv(multicaReReviewDryRunEnv, "")
+
+		var created []string
+		var commented []string
+		mc := mockMultica(
+			func(issueID, content, key string) { commented = append(commented, issueID) },
+			nil,
+			nil,
+			nil,
+		)
+		mc.CreateIssueFunc = func(ctx context.Context, repoName, prNumber, fullURL string) error {
+			created = append(created, fullURL)
+			return nil
+		}
+
+		trackedPR := makePR(1, newSHA1)
+		untrackedPR := makePR(2, newSHA2) // already has an older team review on GitHub, but wasn't on the board yet
+
+		mockClient := &MockGHClient{
+			GetRepositoriesFunc: func(ctx context.Context, owner string, limit int) ([]string, error) {
+				return []string{"kubescape/repo1"}, nil
+			},
+			GetIssuesAndPullsFunc: func(ctx context.Context, repo string, limit int) ([]string, []PullRequestDetail, error) {
+				return nil, []PullRequestDetail{trackedPR, untrackedPR}, nil
+			},
+			GetProjectItemsWithStateFunc: func(ctx context.Context, owner, board string, limit int) ([]ProjectItem, error) {
+				if board == prTrackingBoard {
+					return []ProjectItem{{ID: "item-1", URL: prURL(1)}}, nil
+				}
+				return nil, nil
+			},
+			GetProjectIDFunc: func(ctx context.Context, owner, board string) (string, error) {
+				return "project-" + board, nil
+			},
+			GetContentIDFunc: func(ctx context.Context, url string) (string, error) {
+				return "content-123", nil
+			},
+			AddProjectItemWithIDsFunc: func(ctx context.Context, projectID, contentID string) (string, error) {
+				return "item-new", nil
+			},
+			AddProjectItemFunc: func(ctx context.Context, owner, board, url string) error {
+				return nil
+			},
+			GetToArchiveFieldOptionFunc: func(ctx context.Context, owner, board string) (string, string, error) {
+				return "field-123", "option-archive", nil
+			},
+			GetSingleSelectOptionsFunc: func(ctx context.Context, owner, board string) (map[string]FieldOption, error) {
+				return statusOptions(), nil
+			},
+			UpdateProjectItemFieldFunc: func(ctx context.Context, projectID, itemID, fieldID, optionID string) error {
+				return nil
+			},
+		}
+
+		Run(t.Context(), mockClient, mc)
+
+		if !slices.Equal(created, []string{prURL(2)}) {
+			t.Errorf("created multica issues = %v, want [%s]", created, prURL(2))
+		}
+		if !slices.Equal(commented, []string{"iss-1"}) {
+			t.Errorf("re-review commented issues = %v, want [iss-1]", commented)
+		}
+	})
 }

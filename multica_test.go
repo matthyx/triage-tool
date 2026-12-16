@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParsePRRepoAndNumber(t *testing.T) {
@@ -59,7 +60,7 @@ func TestMulticaIssueInvocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	url := "https://github.com/kubescape/node-agent/pull/808"
-	if err := defaultCreateMulticaIssue(t.Context(), "node-agent", "808", url); err != nil {
+	if err := NewRealMulticaClient().CreateIssue(t.Context(), "node-agent", "808", url); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(capture)
@@ -67,7 +68,7 @@ func TestMulticaIssueInvocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
-	wantPrefix := []string{"issue", "create", "--assignee", "Copilot", "--title", "node-agent 808", "--description"}
+	wantPrefix := []string{"issue", "create", "--assignee", "Codex", "--title", "node-agent 808", "--description"}
 	if len(args) != 8 || !slices.Equal(args[:7], wantPrefix) {
 		t.Fatalf("unexpected command arguments: %q", args)
 	}
@@ -77,5 +78,328 @@ func TestMulticaIssueInvocation(t *testing.T) {
 	}
 	if args[7] != wantDescription || !strings.Contains(args[7], url) || strings.Contains(args[7], "{{.PRURL}}") {
 		t.Fatalf("unexpected description: %q", args[7])
+	}
+}
+
+func TestNeedsReReview(t *testing.T) {
+	base := signalBase
+	oldSHA := "1111111111111111111111111111111111111111"
+	newSHA := "2222222222222222222222222222222222222222"
+
+	rev := func(at time.Time, login, state, sha string) CommentEvent {
+		return CommentEvent{Login: login, At: at, State: state, CommitOID: sha}
+	}
+
+	tests := []struct {
+		name        string
+		pr          PullRequestDetail
+		wantOK      bool
+		wantLastSHA string
+	}{
+		{
+			name: "team review on old SHA and new head SHA triggers",
+			pr: PullRequestDetail{
+				Author:     "author",
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, oldSHA),
+				},
+			},
+			wantOK:      true,
+			wantLastSHA: oldSHA,
+		},
+		{
+			name: "team review already on head SHA does not trigger",
+			pr: PullRequestDetail{
+				Author:     "author",
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, newSHA),
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "bot review on new head SHA does not mask old team review",
+			pr: PullRequestDetail{
+				Author:     "author",
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, oldSHA),
+					{Login: "coderabbitai", IsBot: true, At: base.Add(time.Hour), State: "COMMENTED", CommitOID: newSHA},
+				},
+			},
+			wantOK:      true,
+			wantLastSHA: oldSHA,
+		},
+		{
+			name: "author inline reply review on new head SHA does not mask old team review",
+			pr: PullRequestDetail{
+				Author:     "author",
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "entlein", reviewChangesRequested, oldSHA),
+					rev(base.Add(time.Hour), "author", "COMMENTED", newSHA),
+				},
+			},
+			wantOK:      true,
+			wantLastSHA: oldSHA,
+		},
+		{
+			name: "comment-only team interaction without formal review does not trigger",
+			pr: PullRequestDetail{
+				Author:     "author",
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					at(base, "matthyx"),
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "draft PR with new commit after team review still triggers",
+			pr: PullRequestDetail{
+				Author:     "author",
+				IsDraft:    true,
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, oldSHA),
+				},
+			},
+			wantOK:      true,
+			wantLastSHA: oldSHA,
+		},
+		{
+			name: "conflicting PR is skipped",
+			pr: PullRequestDetail{
+				Author:     "author",
+				Mergeable:  mergeableConflicting,
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, oldSHA),
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "manual-review label skips PR",
+			pr: PullRequestDetail{
+				Author:     "author",
+				HeadRefOid: newSHA,
+				Labels:     []Label{{Name: labelManualReview}},
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, oldSHA),
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "team-authored PR is skipped",
+			pr: PullRequestDetail{
+				Author:     "matthyx",
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "entlein", "COMMENTED", oldSHA),
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "GCd review commit OID with non-empty HeadRefOid triggers",
+			pr: PullRequestDetail{
+				Author:     "author",
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, ""),
+				},
+			},
+			wantOK:      true,
+			wantLastSHA: "",
+		},
+		{
+			name: "newest team review matches head SHA even if earlier team review was old",
+			pr: PullRequestDetail{
+				Author:     "author",
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, oldSHA),
+					rev(base.Add(time.Hour), "entlein", reviewApproved, newSHA),
+				},
+			},
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotSHA, gotOK := needsReReview(tc.pr, myTeam)
+			if gotOK != tc.wantOK || gotSHA != tc.wantLastSHA {
+				t.Errorf("needsReReview() = (%q, %v), want (%q, %v)", gotSHA, gotOK, tc.wantLastSHA, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestSelectMatchingMulticaIssue(t *testing.T) {
+	base := signalBase
+	issues := []multicaIssue{
+		{ID: "comment-hit", Identifier: "KUB-1", Title: "kubescape 6890", Status: "in_review", UpdatedAt: base.Add(5 * time.Hour)},
+		{ID: "cancelled-hit", Identifier: "KUB-2", Title: "kubescape 6889", Status: "cancelled", UpdatedAt: base.Add(4 * time.Hour)},
+		{ID: "done-older", Identifier: "KUB-3", Title: "kubescape 6889", Status: "done", UpdatedAt: base.Add(3 * time.Hour)},
+		{ID: "active-hit", Identifier: "KUB-4", Title: "kubescape 6889", Status: "in_review", UpdatedAt: base.Add(time.Hour)},
+	}
+
+	got, ok := selectMatchingMulticaIssue(issues, "kubescape 6889")
+	if !ok || got.ID != "active-hit" {
+		t.Fatalf("selectMatchingMulticaIssue() = (%+v, %v), want active-hit", got, ok)
+	}
+
+	onlyDone := []multicaIssue{
+		{ID: "done-old", Identifier: "KUB-5", Title: "kubescape 6889", Status: "done", UpdatedAt: base},
+		{ID: "done-new", Identifier: "KUB-6", Title: "kubescape 6889", Status: "done", UpdatedAt: base.Add(time.Hour)},
+	}
+	got, ok = selectMatchingMulticaIssue(onlyDone, "kubescape 6889")
+	if !ok || got.ID != "done-new" {
+		t.Fatalf("selectMatchingMulticaIssue(onlyDone) = (%+v, %v), want done-new", got, ok)
+	}
+
+	if _, ok := selectMatchingMulticaIssue(issues, "kubescape 9999"); ok {
+		t.Fatal("expected no match for unrelated title")
+	}
+}
+
+func TestAgentCommentMentionsSHA(t *testing.T) {
+	headSHA := "10f27c00abcd1234567890abcdef1234567890ef"
+	tests := []struct {
+		name     string
+		comments []multicaComment
+		want     bool
+	}{
+		{
+			name:     "full 40-char SHA in agent comment",
+			comments: []multicaComment{{AuthorType: "agent", Content: "Rechecked PR at " + headSHA + " against master."}},
+			want:     true,
+		},
+		{
+			name:     "backticked 8-char prefix in agent comment",
+			comments: []multicaComment{{AuthorType: "agent", Content: "Rechecked [PR #6786](...) at `10f27c00`."}},
+			want:     true,
+		},
+		{
+			name:     "exact 7-char prefix in agent comment",
+			comments: []multicaComment{{AuthorType: "agent", Content: "head 10F27C0 looks good"}},
+			want:     true,
+		},
+		{
+			name:     "member comment mentioning SHA is ignored",
+			comments: []multicaComment{{AuthorType: "member", Content: "please check " + headSHA}},
+			want:     false,
+		},
+		{
+			name:     "different SHA sharing 8-char prefix does not match",
+			comments: []multicaComment{{AuthorType: "agent", Content: "Reviewed `10f27c00deadbeef` earlier"}},
+			want:     false,
+		},
+		{
+			name:     "hex char immediately before prefix does not match",
+			comments: []multicaComment{{AuthorType: "agent", Content: "Commit a10f27c00abcd is unrelated"}},
+			want:     false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := agentCommentMentionsSHA(tc.comments, headSHA); got != tc.want {
+				t.Errorf("agentCommentMentionsSHA() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if agentCommentMentionsSHA([]multicaComment{{AuthorType: "agent", Content: "abc123"}}, "abc123") {
+		t.Error("expected SHA shorter than 7 chars to return false")
+	}
+}
+
+func TestMulticaReReviewCLI(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "invocations.log")
+	t.Setenv("MULTICA_LOG", logFile)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	script := `#!/bin/sh
+printf '%s\t' "$@" >> "$MULTICA_LOG"
+printf '\n' >> "$MULTICA_LOG"
+case "$1 $2 $3" in
+  "issue search "*)
+    echo "warning on stderr" >&2
+    printf '{"issues":[{"id":"iss-1","identifier":"KUB-1","title":"kubescape 6889","status":"in_review","created_at":"2026-12-16T10:00:00Z","updated_at":"2026-12-16T12:00:00Z","metadata":{"triage_last_rereview_sha":"oldsha"}}]}'
+    ;;
+  "issue runs iss-empty")
+    printf '[]'
+    ;;
+  "issue runs iss-busy")
+    printf '[{"id":"run-1"}]'
+    ;;
+  "issue comment list")
+    printf '[{"id":"c-1","author_type":"agent","content":"Reviewed at oldsha1","created_at":"2026-12-16T11:00:00Z"}]'
+    ;;
+  "issue comment add"|"issue metadata set")
+    printf '{"ok":true}'
+    ;;
+  *)
+    echo "unexpected command: $*" >&2
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "multica"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	client := NewRealMulticaClient()
+
+	issues, err := client.SearchIssues(t.Context(), "kubescape 6889")
+	if err != nil {
+		t.Fatalf("SearchIssues() error = %v", err)
+	}
+	if len(issues) != 1 || issues[0].ID != "iss-1" || issues[0].Identifier != "KUB-1" || issues[0].Metadata[multicaReReviewMetaKey] != "oldsha" {
+		t.Fatalf("unexpected search issues: %+v", issues)
+	}
+
+	busy, err := client.HasActiveRuns(t.Context(), "iss-empty")
+	if err != nil || busy {
+		t.Fatalf("HasActiveRuns(iss-empty) = (%v, %v), want (false, nil)", busy, err)
+	}
+	busy, err = client.HasActiveRuns(t.Context(), "iss-busy")
+	if err != nil || !busy {
+		t.Fatalf("HasActiveRuns(iss-busy) = (%v, %v), want (true, nil)", busy, err)
+	}
+
+	comments, err := client.ListComments(t.Context(), "iss-1")
+	if err != nil || len(comments) != 1 || comments[0].AuthorType != "agent" {
+		t.Fatalf("unexpected comments: %+v, err=%v", comments, err)
+	}
+
+	if err := client.AddComment(t.Context(), "iss-1", multicaReReviewComment, "triage-rereview-newsha"); err != nil {
+		t.Fatalf("AddComment() error = %v", err)
+	}
+	if err := client.SetMetadata(t.Context(), "iss-1", multicaReReviewMetaKey, "newsha"); err != nil {
+		t.Fatalf("SetMetadata() error = %v", err)
+	}
+
+	logged, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(logged), "\n"), "\n")
+	wantLines := []string{
+		"issue\tsearch\tkubescape 6889\t--include-closed\t--output\tjson\t--limit\t20\t",
+		"issue\truns\tiss-empty\t--active\t--output\tjson\t",
+		"issue\truns\tiss-busy\t--active\t--output\tjson\t",
+		"issue\tcomment\tlist\tiss-1\t--output\tjson\t",
+		"issue\tcomment\tadd\tiss-1\t--content\tcheck again\t--idempotency-key\ttriage-rereview-newsha\t",
+		"issue\tmetadata\tset\tiss-1\t--key\ttriage_last_rereview_sha\t--type\tstring\t--value\tnewsha\t",
+	}
+	if !slices.Equal(lines, wantLines) {
+		t.Fatalf("CLI invocations mismatch:\ngot:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(wantLines, "\n"))
 	}
 }

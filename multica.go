@@ -2,11 +2,38 @@ package main
 
 import (
 	"context"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/url"
 	"os/exec"
+	"slices"
 	"strings"
+	"time"
 )
+
+const (
+	multicaReReviewComment   = "check again"
+	multicaReReviewMetaKey   = "triage_last_rereview_sha"
+	multicaReReviewDryRunEnv = "TRIAGE_REREVIEW_DRY_RUN"
+)
+
+type multicaIssue struct {
+	ID         string         `json:"id"`
+	Identifier string         `json:"identifier"`
+	Title      string         `json:"title"`
+	Status     string         `json:"status"`
+	CreatedAt  time.Time      `json:"created_at"`
+	UpdatedAt  time.Time      `json:"updated_at"`
+	Metadata   map[string]any `json:"metadata"`
+}
+
+type multicaComment struct {
+	ID         string    `json:"id"`
+	AuthorType string    `json:"author_type"`
+	Content    string    `json:"content"`
+	CreatedAt  time.Time `json:"created_at"`
+}
 
 func parsePRRepoAndNumber(urlStr string) (repo string, number string, ok bool) {
 	parsedURL, err := url.Parse(urlStr)
@@ -20,35 +47,218 @@ func parsePRRepoAndNumber(urlStr string) (repo string, number string, ok bool) {
 	return parts[2], parts[4], true
 }
 
-func parseOwnerAndRepo(urlStr string) (owner string, repo string, ok bool) {
-	parsedURL, err := url.Parse(urlStr)
-	if err != nil {
-		return "", "", false
-	}
-	parts := strings.Split(parsedURL.Path, "/")
-	if len(parts) < 3 {
-		return "", "", false
-	}
-	return parts[1], parts[2], true
+// MulticaClient abstracts Multica CLI operations used by triage workflows.
+type MulticaClient interface {
+	CreateIssue(ctx context.Context, repoName, prNumber, fullURL string) error
+	SearchIssues(ctx context.Context, query string) ([]multicaIssue, error)
+	HasActiveRuns(ctx context.Context, issueID string) (bool, error)
+	ListComments(ctx context.Context, issueID string) ([]multicaComment, error)
+	AddComment(ctx context.Context, issueID, content, idempotencyKey string) error
+	SetMetadata(ctx context.Context, issueID, key, value string) error
 }
 
-var createMulticaIssue = defaultCreateMulticaIssue
+// RealMulticaClient implements MulticaClient by invoking the multica CLI.
+type RealMulticaClient struct{}
 
-func defaultCreateMulticaIssue(ctx context.Context, repoName, prNumber, fullURL string) error {
+func NewRealMulticaClient() *RealMulticaClient {
+	return &RealMulticaClient{}
+}
+
+func runMultica(ctx context.Context, args ...string) error {
+	cmd := exec.CommandContext(ctx, "multica", args...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("multica %s failed: %w (output: %s)", strings.Join(args[:min(3, len(args))], " "), err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+func runMulticaOutput(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "multica", args...)
+	out, err := cmd.Output()
+	if err != nil {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+			return nil, fmt.Errorf("multica %s failed: %w (stderr: %s)", strings.Join(args[:min(3, len(args))], " "), err, strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return nil, fmt.Errorf("multica %s failed: %w", strings.Join(args[:min(3, len(args))], " "), err)
+	}
+	return out, nil
+}
+
+func (c *RealMulticaClient) CreateIssue(ctx context.Context, repoName, prNumber, fullURL string) error {
 	title := fmt.Sprintf("%s %s", repoName, prNumber)
 	description, err := renderPRReviewPrompt(fullURL)
 	if err != nil {
 		return fmt.Errorf("render PR review prompt: %w", err)
 	}
-
-	cmd := exec.CommandContext(ctx, "multica", "issue", "create",
-		"--assignee", "Copilot",
+	return runMultica(ctx, "issue", "create",
+		"--assignee", "Codex",
 		"--title", title,
 		"--description", description,
 	)
-	output, err := cmd.CombinedOutput()
+}
+
+func (c *RealMulticaClient) SearchIssues(ctx context.Context, query string) ([]multicaIssue, error) {
+	out, err := runMulticaOutput(ctx, "issue", "search", query, "--include-closed", "--output", "json", "--limit", "20")
 	if err != nil {
-		return fmt.Errorf("multica execution failed: %w (output: %s)", err, strings.TrimSpace(string(output)))
+		return nil, err
 	}
-	return nil
+	var resp struct {
+		Issues []multicaIssue `json:"issues"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return nil, fmt.Errorf("decode multica search output: %w", err)
+	}
+	return resp.Issues, nil
+}
+
+func (c *RealMulticaClient) HasActiveRuns(ctx context.Context, issueID string) (bool, error) {
+	out, err := runMulticaOutput(ctx, "issue", "runs", issueID, "--active", "--output", "json")
+	if err != nil {
+		return false, err
+	}
+	var runs []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(out, &runs); err != nil {
+		return false, fmt.Errorf("decode multica active runs output: %w", err)
+	}
+	return len(runs) > 0, nil
+}
+
+func (c *RealMulticaClient) ListComments(ctx context.Context, issueID string) ([]multicaComment, error) {
+	out, err := runMulticaOutput(ctx, "issue", "comment", "list", issueID, "--output", "json")
+	if err != nil {
+		return nil, err
+	}
+	var comments []multicaComment
+	if err := json.Unmarshal(out, &comments); err != nil {
+		return nil, fmt.Errorf("decode multica comments output: %w", err)
+	}
+	return comments, nil
+}
+
+func (c *RealMulticaClient) AddComment(ctx context.Context, issueID, content, idempotencyKey string) error {
+	return runMultica(ctx, "issue", "comment", "add", issueID,
+		"--content", content,
+		"--idempotency-key", idempotencyKey,
+	)
+}
+
+func (c *RealMulticaClient) SetMetadata(ctx context.Context, issueID, key, value string) error {
+	return runMultica(ctx, "issue", "metadata", "set", issueID,
+		"--key", key,
+		"--type", "string",
+		"--value", value,
+	)
+}
+
+// latestTeamReview returns the newest non-bot formal GitHub review submitted by
+// a member of team, keeping the later event when timestamps tie.
+func latestTeamReview(events []CommentEvent, team []string) (CommentEvent, bool) {
+	var latest CommentEvent
+	found := false
+	for _, e := range events {
+		if e.IsBot || isBotLogin(e.Login) || e.State == "" || !slices.Contains(team, e.Login) {
+			continue
+		}
+		if !found || !e.At.Before(latest.At) {
+			latest = e
+			found = true
+		}
+	}
+	return latest, found
+}
+
+// skipMulticaReview reports whether automated Multica ticket creation and
+// re-reviews should be skipped for pr.
+func skipMulticaReview(pr PullRequestDetail, team []string) bool {
+	return slices.Contains(team, pr.Author) || pr.HasLabel(labelManualReview)
+}
+
+// needsReReview reports whether pr has new commits since the team's latest
+// formal GitHub review, returning the last reviewed commit SHA.
+func needsReReview(pr PullRequestDetail, team []string) (lastReviewCommit string, ok bool) {
+	if skipMulticaReview(pr, team) || pr.Mergeable == mergeableConflicting || pr.HeadRefOid == "" {
+		return "", false
+	}
+	lastRev, found := latestTeamReview(pr.Conversation, team)
+	if !found || lastRev.CommitOID == pr.HeadRefOid {
+		return "", false
+	}
+	return lastRev.CommitOID, true
+}
+
+// selectMatchingMulticaIssue picks the best non-cancelled ticket whose title
+// matches expectedTitle exactly, preferring active/non-done tickets over done
+// ones and breaking ties by most recent activity.
+func selectMatchingMulticaIssue(issues []multicaIssue, expectedTitle string) (multicaIssue, bool) {
+	var best multicaIssue
+	found := false
+	for _, iss := range issues {
+		if iss.Title != expectedTitle || iss.Status == "cancelled" {
+			continue
+		}
+		if !found || isBetterMulticaMatch(iss, best) {
+			best = iss
+			found = true
+		}
+	}
+	return best, found
+}
+
+func isBetterMulticaMatch(candidate, current multicaIssue) bool {
+	candDone := candidate.Status == "done"
+	currDone := current.Status == "done"
+	if candDone != currDone {
+		return !candDone
+	}
+	if cmp := candidate.UpdatedAt.Compare(current.UpdatedAt); cmp != 0 {
+		return cmp > 0
+	}
+	return candidate.CreatedAt.After(current.CreatedAt)
+}
+
+func isASCIIHex(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+// agentCommentMentionsSHA reports whether any agent comment mentions headSHA
+// (either full SHA or a hex-word-bounded prefix of at least 7 characters).
+func agentCommentMentionsSHA(comments []multicaComment, headSHA string) bool {
+	headSHA = strings.ToLower(strings.TrimSpace(headSHA))
+	if len(headSHA) < 7 {
+		return false
+	}
+	prefix := headSHA[:7]
+	for _, c := range comments {
+		if c.AuthorType != "agent" {
+			continue
+		}
+		content := strings.ToLower(c.Content)
+		searchFrom := 0
+		for {
+			rel := strings.Index(content[searchFrom:], prefix)
+			if rel < 0 {
+				break
+			}
+			idx := searchFrom + rel
+			if idx == 0 || !isASCIIHex(content[idx-1]) {
+				end := idx + len(prefix)
+				for end < len(content) && isASCIIHex(content[end]) {
+					end++
+				}
+				tok := content[idx:end]
+				if len(tok) <= len(headSHA) && strings.HasPrefix(headSHA, tok) {
+					return true
+				}
+			}
+			searchFrom = idx + len(prefix)
+		}
+	}
+	return false
+}
+
+func shortSHA(sha string) string {
+	return sha[:min(7, len(sha))]
 }

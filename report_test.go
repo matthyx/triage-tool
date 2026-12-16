@@ -96,7 +96,7 @@ func TestAttentionListsSorting(t *testing.T) {
 		},
 	}
 
-	out := captureOutput(t, func() { Run(ctx, mockClient) })
+	out := captureOutput(t, func() { Run(ctx, mockClient, &MockMulticaClient{}) })
 
 	attnSectionIdx := strings.Index(out, "PULL REQUESTS NEEDING ATTENTION")
 	if attnSectionIdx == -1 {
@@ -191,7 +191,7 @@ func TestApprovedPRWithMergeConflictExcludedFromReadyToMerge(t *testing.T) {
 		},
 	}
 
-	out := captureOutput(t, func() { Run(ctx, mockClient) })
+	out := captureOutput(t, func() { Run(ctx, mockClient, &MockMulticaClient{}) })
 
 	attnSectionIdx := strings.Index(out, "APPROVED & READY TO MERGE:")
 	if attnSectionIdx == -1 {
@@ -231,12 +231,24 @@ func TestStaleOrWaitingSkipsMatthyxPRs(t *testing.T) {
 			ReviewDecision: "REVIEW_REQUIRED",
 			UpdatedAt:      now.Add(-10 * 24 * time.Hour),
 		},
+		"https://github.com/kubescape/repo1/pull/3": {
+			URL:            "https://github.com/kubescape/repo1/pull/3",
+			Title:          "Teammate stale PR",
+			Repository:     "kubescape/repo1",
+			Author:         "entlein",
+			CIState:        "SUCCESS",
+			ReviewDecision: "REVIEW_REQUIRED",
+			UpdatedAt:      now.Add(-10 * 24 * time.Hour),
+		},
 	}
 
 	out := captureOutput(t, func() { printAttentionReport(allPRDetails) })
 
 	if strings.Contains(out, "https://github.com/kubescape/repo1/pull/1") {
 		t.Errorf("expected PR authored by matthyx (pull/1) to be skipped in STALE OR WAITING ON REVIEWS, output:\n%s", out)
+	}
+	if strings.Contains(out, "https://github.com/kubescape/repo1/pull/3") {
+		t.Errorf("expected PR authored by entlein (pull/3) to be skipped in STALE OR WAITING ON REVIEWS, output:\n%s", out)
 	}
 	if !strings.Contains(out, "https://github.com/kubescape/repo1/pull/2") {
 		t.Errorf("expected PR authored by otheruser (pull/2) to appear in STALE OR WAITING ON REVIEWS, output:\n%s", out)

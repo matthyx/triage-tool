@@ -2,15 +2,15 @@
 
 Keeps the `kubescape` GitHub Projects boards in sync with reality: it adds untracked
 open issues and pull requests to the bug and PR boards, moves closed or merged items
-to **To Archive**, moves team PRs (`myTeam`) to **WIP**, routes open PRs between **Waiting on Author**
-and **Needs Reviewer** based on who spoke last in the conversation — plus whether the PR has a
+to **To Archive**, routes open PRs between **Waiting on Author** and **Needs Reviewer**
+based on who spoke last in the conversation — plus whether the PR has a
 **merge conflict** or an **outstanding change request** — manages the **`needs-rebase`** label
 on conflicting and resolved PRs across tracked repositories, empties the **To Archive** column on
 both boards by archiving all items there before exit, and prints a priority report of the PRs
 needing attention.
 
-Routing only ever touches items whose current status is unset, *Waiting on Author*,
-*Needs Reviewer*, or *WIP*, so a manually curated column is never overwritten. If the PR board is
+Routing only ever touches items whose current status is unset, *Waiting on Author*, or
+*Needs Reviewer*, so a manually curated column is never overwritten. If the PR board is
 not shaped as expected — a routing option missing, the options split across several
 fields, or the status field not named `Status` — routing disables itself for that run
 and prints the reason instead of guessing.
@@ -19,23 +19,22 @@ and prints the reason instead of guessing.
 
 Every routing decision is made by one function, in this fixed order:
 
-1. **Own / Team PR.** If the PR is authored by a member of `myTeam`, the column is *WIP*, reason `own-pr`.
-2. **Last commenter.** Work out the column the conversation implies: *Waiting on Author*
+1. **Last commenter.** Work out the column the conversation implies: *Waiting on Author*
    if someone on the team spoke last, *Needs Reviewer* if the team took part and someone else replied.
-3. **Nothing to do.** If that rule has no opinion — the team never spoke on the PR — the run
+2. **Nothing to do.** If that rule has no opinion — the team never spoke on the PR — the run
    stops here and the PR is left alone. No other signal can override this.
-4. **Merge conflict.** Otherwise, if GitHub reports the PR as `CONFLICTING`, the column
+3. **Merge conflict.** Otherwise, if GitHub reports the PR as `CONFLICTING`, the column
    is *Waiting on Author*, reason `merge-conflict`.
-5. **Outstanding change request.** Otherwise, if a change request is still unaddressed,
+4. **Outstanding change request.** Otherwise, if a change request is still unaddressed,
    the column is *Waiting on Author*, reason `changes-requested`.
-6. **Fall through.** Otherwise the last-commenter answer stands, reason `last-commenter`.
+5. **Fall through.** Otherwise the last-commenter answer stands, reason `last-commenter`.
 
 Conflict outranks an outstanding change request only in the reason that gets logged —
 both resolve to the same column. A merge conflict is a machine-verifiable fact while
 "unaddressed change request" is a derived judgement, so the more objective reason is the
 one printed.
 
-Step 3 is what makes non-own PR behaviour predictable: these signals can only **hold** a PR
+Step 2 is what makes routing predictable: these signals can only **hold** a PR
 in *Waiting on Author*; they never move a PR the last-commenter rule would have left
 alone, and they never produce a *Needs Reviewer* the last-commenter rule did not already
 produce.
@@ -85,14 +84,17 @@ visible in the fetched conversation window, the PR is pinned conservatively.
 | `would add "needs-rebase" label to <url>` | Same, under `TRIAGE_ROUTING_DRY_RUN`. |
 | `removed "needs-rebase" label from <url>` | The `needs-rebase` label was removed. |
 | `would remove "needs-rebase" label from <url>` | Same, under `TRIAGE_ROUTING_DRY_RUN`. |
+| `commented "check again" on multica issue <id> for pr <url> (...)` | Re-review requested on an existing Multica ticket. |
+| `would comment "check again" on multica issue <id> for pr <url> (...)` | Same, under `TRIAGE_REREVIEW_DRY_RUN`. |
 
 The `by-conflict` and `by-changes-requested` counters in the routing summary count
 **decisions, not mutations**, so they include PRs already sitting in the right column.
 
 ## Multica PR reviews
 
-When an untracked PR from outside `myTeam` is successfully added to the PR board,
-the tool creates a Multica task assigned to `Copilot`. Its review instructions live in
+When an untracked PR from outside `myTeam` (without the `manual-review` label) is
+successfully added to the PR board, the tool creates a Multica task assigned to
+`Codex`. Its review instructions live in
 [`prompts/pr-review.tmpl`](prompts/pr-review.tmpl), a Go text template with a `PRURL`
 field. Edit this file to change the review policy, then rebuild with `go build .`.
 The template is embedded in the binary, so deployment needs no separate prompt file.
@@ -103,12 +105,30 @@ validation, maintainability, review history, evidence, approval criteria, a summ
 and safe execution. These are instructions for the reviewing agent; the triage tool
 does not itself enforce the review policy or provide an execution sandbox.
 
+### Re-reviews on new commits
+
+For open, non-conflicting PRs outside `myTeam` (excluding PRs with the `manual-review`
+label, PRs newly added in the current run, and PRs parked in **To Archive**), the tool
+compares the PR's current `headRefOid` against the commit OID of the latest formal
+GitHub review submitted by a member of `myTeam`. When the head commit is newer (or the
+reviewed commit OID is missing after a force-push), it searches Multica for the matching
+non-cancelled ticket titled `<repo> <number>` (including `done` tickets, since GitHub is
+the source of truth) and posts `"check again"` if:
+
+- the ticket is not in `todo`, `in_progress`, or `backlog`;
+- the ticket does not already record `triage_last_rereview_sha` for the current head SHA;
+- no Multica agent run is currently active on the ticket; and
+- no agent comment on the ticket already mentions the current head SHA.
+
+Comments use `--idempotency-key triage-rereview-<headRefOid>` and record `triage_last_rereview_sha` in ticket metadata so repeated runs do not re-trigger for the same commit.
+
 ## Environment variables
 
 | Variable | Purpose |
 | --- | --- |
 | `GITHUB_TOKEN` | **Required.** Token for the GraphQL API. Also read from a `.env` file. |
 | `TRIAGE_ROUTING_DRY_RUN` | When set to any non-empty value, board routing and label management run in dry-run mode and log intended mutations without writing to GitHub. |
+| `TRIAGE_REREVIEW_DRY_RUN` | When set to any non-empty value, Multica re-review checks run in dry-run mode and log intended `"check again"` comments without writing comments or metadata to Multica. |
 | `TRIAGE_CONCURRENCY` | Maximum concurrent workers for API operations (defaults to `min(8, max(1, GOMAXPROCS*2))`). |
 
 `TRIAGE_ROUTING_DRY_RUN` gates **board routing and label mutations**. Adding items to boards,

@@ -16,5 +16,5 @@ func main() {
 		os.Exit(1)
 	}
 	client := NewRealGHClient(token)
-	Run(context.Background(), client)
+	Run(context.Background(), client, NewRealMulticaClient())
 }

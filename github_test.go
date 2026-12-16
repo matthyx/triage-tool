@@ -548,13 +548,15 @@ func TestRealGHClient_GetIssuesAndPulls(t *testing.T) {
 											"updatedAt": "2026-12-14T10:00:00Z",
 											"reviewDecision": "REVIEW_REQUIRED",
 											"mergeable": "MERGEABLE",
+											"headRefOid": "headsha1234567890",
 											"author": {"login": "alice", "__typename": "User"},
 											"labels": {"nodes": [{"id": "lbl-1", "name": "needs-rebase"}]},
 											"commits": {"nodes": [{"commit": {"committedDate": "2026-12-14T09:00:00Z", "statusCheckRollup": {"state": "SUCCESS"}}}]},
 											"comments": {"nodes": [{"createdAt": "2026-12-14T09:30:00Z", "author": {"login": "alice", "__typename": "User"}}]},
 											"reviews": {"nodes": [
-												{"submittedAt": null, "state": "PENDING", "author": {"login": "matthyx", "__typename": "User"}},
-												{"submittedAt": "2026-12-14T09:15:00Z", "state": "COMMENTED", "author": {"login": "coderabbitai", "__typename": "Bot"}}
+												{"submittedAt": null, "state": "PENDING", "author": {"login": "matthyx", "__typename": "User"}, "commit": {"oid": "pendingsha"}},
+												{"submittedAt": "2026-12-14T09:15:00Z", "state": "COMMENTED", "author": {"login": "coderabbitai", "__typename": "Bot"}, "commit": {"oid": "botrevsha123"}},
+												{"submittedAt": "2026-12-14T09:45:00Z", "state": "CHANGES_REQUESTED", "author": {"login": "matthyx", "__typename": "User"}, "commit": null}
 											]}
 										}
 									],
@@ -662,13 +664,15 @@ func TestRealGHClient_GetIssuesAndPulls(t *testing.T) {
 		if p0.Repository != "kubescape/kubescape" ||
 			p0.Author != "alice" ||
 			p0.CIState != "SUCCESS" ||
+			p0.HeadRefOid != "headsha1234567890" ||
 			!p0.LastCommitAt.Equal(wantCommitAt) ||
 			!slices.Equal(p0.Labels, []Label{{ID: "lbl-1", Name: "needs-rebase"}}) {
 			t.Errorf("unexpected PR[0] fields: %+v", p0)
 		}
 		wantConv := []CommentEvent{
-			{Login: "coderabbitai", IsBot: true, At: time.Date(2026, 12, 14, 9, 15, 0, 0, time.UTC), State: "COMMENTED"},
+			{Login: "coderabbitai", IsBot: true, At: time.Date(2026, 12, 14, 9, 15, 0, 0, time.UTC), State: "COMMENTED", CommitOID: "botrevsha123"},
 			{Login: "alice", IsBot: false, At: time.Date(2026, 12, 14, 9, 30, 0, 0, time.UTC)},
+			{Login: "matthyx", IsBot: false, At: time.Date(2026, 12, 14, 9, 45, 0, 0, time.UTC), State: "CHANGES_REQUESTED", CommitOID: ""},
 		}
 		if !slices.Equal(p0.Conversation, wantConv) {
 			t.Errorf("PR[0].Conversation = %+v, want %+v", p0.Conversation, wantConv)

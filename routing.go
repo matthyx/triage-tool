@@ -11,7 +11,6 @@ const (
 	statusToArchive       = "To Archive"
 	statusWaitingOnAuthor = "Waiting on Author"
 	statusNeedsReviewer   = "Needs Reviewer"
-	statusWIP             = "WIP"
 
 	// mergeableConflicting is the one MergeableState that means the author must
 	// act. MERGEABLE, UNKNOWN and "" are treated as absence of signal.
@@ -27,9 +26,9 @@ const (
 	reasonMergeConflict    = "merge-conflict"
 	reasonChangesRequested = "changes-requested"
 	reasonLastCommenter    = "last-commenter"
-	reasonOwnPR            = "own-pr"
 
-	labelNeedsRebase = "needs-rebase"
+	labelNeedsRebase  = "needs-rebase"
+	labelManualReview = "manual-review"
 )
 
 // Label represents a GitHub label attached to an item or repository.
@@ -41,14 +40,15 @@ type Label struct {
 // routableStatuses are the only current statuses the routing rule may overwrite.
 // "To Archive" is deliberately absent: a human can park an open PR there to mean
 // "stop showing me this", and routing must not yank it back out.
-var routableStatuses = []string{"", statusWaitingOnAuthor, statusNeedsReviewer, statusWIP}
+var routableStatuses = []string{"", statusWaitingOnAuthor, statusNeedsReviewer}
 
 // CommentEvent is one conversation event, already stripped of GraphQL shapes.
 type CommentEvent struct {
-	Login string
-	IsBot bool
-	At    time.Time // comment createdAt / review submittedAt
-	State string    // review state ("" for issue comments)
+	Login     string
+	IsBot     bool
+	At        time.Time // comment createdAt / review submittedAt
+	State     string    // review state ("" for issue comments)
+	CommitOID string    // reviewed commit SHA ("" for issue comments or GC'd commits)
 }
 
 type PullRequestDetail struct {
@@ -63,6 +63,7 @@ type PullRequestDetail struct {
 	CIState        string
 	Conversation   []CommentEvent // oldest first
 	Mergeable      string         // MergeableState: "MERGEABLE" | "CONFLICTING" | "UNKNOWN" | ""
+	HeadRefOid     string         // SHA of the PR's current head commit
 	LastCommitAt   time.Time      // committedDate of the PR tip commit; zero when absent
 	Labels         []Label
 }
@@ -86,7 +87,7 @@ func (pr PullRequestDetail) LabelID(name string) string {
 }
 
 // managedStatuses are the status names this tool knows how to set.
-var managedStatuses = []string{statusToArchive, statusWaitingOnAuthor, statusNeedsReviewer, statusWIP}
+var managedStatuses = []string{statusToArchive, statusWaitingOnAuthor, statusNeedsReviewer}
 
 // botLogins are actors whose comments never count as a human reply. This is
 // secondary to the __typename check and only catches human-typed service accounts.
@@ -183,15 +184,11 @@ func changesRequestedOutstanding(pr PullRequestDetail) bool {
 }
 
 // routeTarget decides the column an open PR belongs in and why, applying the
-// signal precedence: own PR to WIP first, then last-commenter as a gate, then
-// merge conflict, then an outstanding change request. Both overrides can only
-// redirect a move toward "Waiting on Author"; neither can create a move the
-// last-commenter rule did not already produce. Returns ("", "") when no move
-// applies.
+// signal precedence: last-commenter as a gate, then merge conflict, then an
+// outstanding change request. Both overrides can only redirect a move toward
+// "Waiting on Author"; neither can create a move the last-commenter rule did
+// not already produce. Returns ("", "") when no move applies.
 func routeTarget(pr PullRequestDetail, team []string) (string, string) {
-	if slices.Contains(team, pr.Author) {
-		return statusWIP, reasonOwnPR
-	}
 	// P0: the frozen last-commenter rule.
 	target := classifyReviewStatus(pr.Conversation, team)
 	// P1: MONOTONICITY GATE. No signal may create a routing candidate the

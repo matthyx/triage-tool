@@ -1,8 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"runtime"
 	"slices"
@@ -32,7 +34,7 @@ func workerPoolSize() int {
 	return min(maxConcurrency, max(1, runtime.GOMAXPROCS(0)*2))
 }
 
-func Run(ctx context.Context, client GHClient) {
+func Run(ctx context.Context, client GHClient, multica MulticaClient) {
 	start := time.Now()
 	defer func() {
 		fmt.Printf("Total time: %v\n", time.Since(start))
@@ -41,11 +43,12 @@ func Run(ctx context.Context, client GHClient) {
 	allIssues, allPulls, allPRDetails, bugItems, prItems := fetchTriageData(ctx, client, 100)
 	issueURLs, prURLs := findUntrackedItems(allIssues, allPulls, bugItems, prItems)
 	bugProjectID, prProjectID := getProjectIDs(ctx, client)
-	newPRItems := addUntrackedItems(ctx, client, bugProjectID, prProjectID, issueURLs, prURLs, allPRDetails)
+	newPRItems := addUntrackedItems(ctx, client, multica, bugProjectID, prProjectID, issueURLs, prURLs, allPRDetails)
 	prItems = append(prItems, newPRItems...)
 	movedBugItems, movedPRItems := archiveClosedItems(ctx, client, bugProjectID, prProjectID, bugItems, prItems)
 	routeOpenPRs(ctx, client, prProjectID, prItems, allPRDetails)
 	syncNeedsRebaseLabels(ctx, client, allPRDetails)
+	triggerReReviews(ctx, multica, allPRDetails, prItems, prURLs)
 	emptyToArchiveColumns(ctx, client, bugProjectID, prProjectID, bugItems, prItems, movedBugItems, movedPRItems, 100)
 	printAttentionReport(allPRDetails)
 }
@@ -178,7 +181,7 @@ func getProjectIDs(ctx context.Context, client GHClient) (bugProjectID, prProjec
 	return
 }
 
-func addUntrackedItems(ctx context.Context, client GHClient, bugProjectID, prProjectID string, issueURLs, prURLs []string, allPRDetails map[string]PullRequestDetail) []ProjectItem {
+func addUntrackedItems(ctx context.Context, client GHClient, multica MulticaClient, bugProjectID, prProjectID string, issueURLs, prURLs []string, allPRDetails map[string]PullRequestDetail) []ProjectItem {
 	var wg sync.WaitGroup
 	var newPRItemsMu sync.Mutex
 	var newPRItems []ProjectItem
@@ -227,9 +230,9 @@ func addUntrackedItems(ctx context.Context, client GHClient, bugProjectID, prPro
 					newPRItemsMu.Unlock()
 
 					pr := allPRDetails[url]
-					if !slices.Contains(myTeam, pr.Author) {
+					if !skipMulticaReview(pr, myTeam) {
 						if repoName, prNumber, ok := parsePRRepoAndNumber(url); ok {
-							if err := createMulticaIssue(ctx, repoName, prNumber, url); err != nil {
+							if err := multica.CreateIssue(ctx, repoName, prNumber, url); err != nil {
 								fmt.Printf("error creating multica issue for pr %s: %v\n", url, err)
 							} else {
 								fmt.Printf("created multica issue for pr %s\n", url)
@@ -372,7 +375,6 @@ func emptyToArchiveColumns(ctx context.Context, client GHClient, bugProjectID, p
 }
 
 func routeOpenPRs(ctx context.Context, client GHClient, prProjectID string, prItems []ProjectItem, allPRDetails map[string]PullRequestDetail) {
-	// Approved PRs are never routed (A8), so a column set before approval can go
 	// Route open PRs between columns based on who spoke last in the conversation.
 	// Disabled loudly rather than guessed at when the board is not shaped as expected.
 	dryRun := os.Getenv("TRIAGE_ROUTING_DRY_RUN") != ""
@@ -381,14 +383,13 @@ func routeOpenPRs(ctx context.Context, client GHClient, prProjectID string, prIt
 	wa, okWA := prOptions[statusWaitingOnAuthor]
 	nr, okNR := prOptions[statusNeedsReviewer]
 	ta := prOptions[statusToArchive]
-	wip, okWIP := prOptions[statusWIP]
 
 	switch {
 	case err != nil:
 		fmt.Printf("routing disabled: %v\n", err)
-	case !okWA || !okNR || !okWIP:
-		fmt.Println(`routing disabled: board is missing "Waiting on Author", "Needs Reviewer", and/or "WIP"`)
-	case wa.FieldID != nr.FieldID || wa.FieldID != ta.FieldID || wa.FieldID != wip.FieldID:
+	case !okWA || !okNR:
+		fmt.Println(`routing disabled: board is missing "Waiting on Author" and/or "Needs Reviewer"`)
+	case wa.FieldID != nr.FieldID || wa.FieldID != ta.FieldID:
 		fmt.Println("routing options span multiple fields, disabling routing")
 	case wa.FieldName != statusFieldName:
 		fmt.Printf("status field is not named %q, disabling routing\n", statusFieldName)
@@ -472,11 +473,7 @@ func routeOpenPRs(ctx context.Context, client GHClient, prProjectID string, prIt
 func syncNeedsRebaseLabels(ctx context.Context, client GHClient, allPRDetails map[string]PullRequestDetail) {
 	dryRun := os.Getenv("TRIAGE_ROUTING_DRY_RUN") != ""
 
-	urls := make([]string, 0, len(allPRDetails))
-	for url := range allPRDetails {
-		urls = append(urls, url)
-	}
-	slices.Sort(urls)
+	urls := slices.Sorted(maps.Keys(allPRDetails))
 
 	var mu sync.Mutex
 	repoLabelIDs := make(map[string]string)
@@ -590,5 +587,137 @@ func syncNeedsRebaseLabels(ctx context.Context, client GHClient, allPRDetails ma
 		fmt.Printf("labels: %d would-add, %d would-remove\n", wouldAdd, wouldRemove)
 	} else {
 		fmt.Printf("labels: %d added, %d removed\n", added, removed)
+	}
+}
+
+type reReviewOutcome int
+
+const (
+	reReviewCommented reReviewOutcome = iota
+	reReviewWouldComment
+	reReviewAlreadyRequested
+	reReviewActiveRun
+	reReviewNoTicket
+	reReviewSkippedStatus
+	reReviewError
+	reReviewOutcomeCount
+)
+
+func reReviewPR(ctx context.Context, multica MulticaClient, pr PullRequestDetail, lastReviewCommit, repoName, prNumber string, dryRun bool) reReviewOutcome {
+	expectedTitle := fmt.Sprintf("%s %s", repoName, prNumber)
+	issues, err := multica.SearchIssues(ctx, expectedTitle)
+	if err != nil {
+		fmt.Printf("error searching multica ticket for pr %s: %v\n", pr.URL, err)
+		return reReviewError
+	}
+
+	issue, found := selectMatchingMulticaIssue(issues, expectedTitle)
+	if !found {
+		fmt.Printf("no multica ticket found for pr %s (title %s)\n", pr.URL, expectedTitle)
+		return reReviewNoTicket
+	}
+
+	switch issue.Status {
+	case "todo", "in_progress", "backlog":
+		return reReviewSkippedStatus
+	}
+
+	if lastSHA, ok := issue.Metadata[multicaReReviewMetaKey].(string); ok && lastSHA == pr.HeadRefOid {
+		return reReviewAlreadyRequested
+	}
+
+	ticketRef := cmp.Or(issue.Identifier, issue.ID)
+
+	active, err := multica.HasActiveRuns(ctx, issue.ID)
+	if err != nil {
+		fmt.Printf("error checking active multica runs for %s (%s): %v\n", ticketRef, pr.URL, err)
+		return reReviewError
+	}
+	if active {
+		return reReviewActiveRun
+	}
+
+	comments, err := multica.ListComments(ctx, issue.ID)
+	if err != nil {
+		fmt.Printf("error listing multica comments for %s (%s): %v\n", ticketRef, pr.URL, err)
+		return reReviewError
+	}
+	if agentCommentMentionsSHA(comments, pr.HeadRefOid) {
+		if !dryRun {
+			if err := multica.SetMetadata(ctx, issue.ID, multicaReReviewMetaKey, pr.HeadRefOid); err != nil {
+				fmt.Printf("warning: failed to backfill multica metadata for %s (%s): %v\n", ticketRef, pr.URL, err)
+			}
+		}
+		return reReviewAlreadyRequested
+	}
+
+	shortHead := shortSHA(pr.HeadRefOid)
+	shortRev := cmp.Or(shortSHA(lastReviewCommit), "unknown")
+
+	if dryRun {
+		fmt.Printf("would comment %q on multica issue %s for pr %s (head %s, last review %s)\n",
+			multicaReReviewComment, ticketRef, pr.URL, shortHead, shortRev)
+		return reReviewWouldComment
+	}
+
+	if err := multica.AddComment(ctx, issue.ID, multicaReReviewComment, "triage-rereview-"+pr.HeadRefOid); err != nil {
+		fmt.Printf("error commenting on multica issue %s for pr %s: %v\n", ticketRef, pr.URL, err)
+		return reReviewError
+	}
+	if err := multica.SetMetadata(ctx, issue.ID, multicaReReviewMetaKey, pr.HeadRefOid); err != nil {
+		fmt.Printf("warning: failed to set multica metadata for %s (%s): %v\n", ticketRef, pr.URL, err)
+	}
+
+	fmt.Printf("commented %q on multica issue %s for pr %s (head %s, last review %s)\n",
+		multicaReReviewComment, ticketRef, pr.URL, shortHead, shortRev)
+	return reReviewCommented
+}
+
+func triggerReReviews(ctx context.Context, multica MulticaClient, allPRDetails map[string]PullRequestDetail, prItems []ProjectItem, newlyAddedPRURLs []string) {
+	dryRun := os.Getenv(multicaReReviewDryRunEnv) != ""
+
+	newlyAdded := make(map[string]bool, len(newlyAddedPRURLs))
+	for _, url := range newlyAddedPRURLs {
+		newlyAdded[url] = true
+	}
+
+	inArchive := make(map[string]bool)
+	for _, item := range prItems {
+		if item.InArchive || item.StatusName == statusToArchive {
+			inArchive[item.URL] = true
+		}
+	}
+
+	var candidates int
+	var counts [reReviewOutcomeCount]atomic.Int64
+
+	wp := workerpool.New(workerPoolSize())
+	for _, url := range slices.Sorted(maps.Keys(allPRDetails)) {
+		if newlyAdded[url] || inArchive[url] {
+			continue
+		}
+		pr := allPRDetails[url]
+		lastReviewCommit, ok := needsReReview(pr, myTeam)
+		if !ok {
+			continue
+		}
+		repoName, prNumber, ok := parsePRRepoAndNumber(pr.URL)
+		if !ok {
+			continue
+		}
+
+		candidates++
+		wp.Submit(func() {
+			counts[reReviewPR(ctx, multica, pr, lastReviewCommit, repoName, prNumber, dryRun)].Add(1)
+		})
+	}
+	wp.StopWait()
+
+	if dryRun {
+		fmt.Printf("rereview: %d candidates, %d would-comment, %d already-requested, %d active-run, %d no-ticket, %d skipped-status, %d errors\n",
+			candidates, counts[reReviewWouldComment].Load(), counts[reReviewAlreadyRequested].Load(), counts[reReviewActiveRun].Load(), counts[reReviewNoTicket].Load(), counts[reReviewSkippedStatus].Load(), counts[reReviewError].Load())
+	} else {
+		fmt.Printf("rereview: %d candidates, %d commented, %d already-requested, %d active-run, %d no-ticket, %d skipped-status, %d errors\n",
+			candidates, counts[reReviewCommented].Load(), counts[reReviewAlreadyRequested].Load(), counts[reReviewActiveRun].Load(), counts[reReviewNoTicket].Load(), counts[reReviewSkippedStatus].Load(), counts[reReviewError].Load())
 	}
 }

@@ -12,10 +12,55 @@ import (
 	"time"
 )
 
-func init() {
-	createMulticaIssue = func(ctx context.Context, repoName, prNumber, fullURL string) error {
-		return nil
+type MockMulticaClient struct {
+	CreateIssueFunc   func(ctx context.Context, repoName, prNumber, fullURL string) error
+	SearchIssuesFunc  func(ctx context.Context, query string) ([]multicaIssue, error)
+	HasActiveRunsFunc func(ctx context.Context, issueID string) (bool, error)
+	ListCommentsFunc  func(ctx context.Context, issueID string) ([]multicaComment, error)
+	AddCommentFunc    func(ctx context.Context, issueID, content, idempotencyKey string) error
+	SetMetadataFunc   func(ctx context.Context, issueID, key, value string) error
+}
+
+func (m *MockMulticaClient) CreateIssue(ctx context.Context, repoName, prNumber, fullURL string) error {
+	if m.CreateIssueFunc != nil {
+		return m.CreateIssueFunc(ctx, repoName, prNumber, fullURL)
 	}
+	return nil
+}
+
+func (m *MockMulticaClient) SearchIssues(ctx context.Context, query string) ([]multicaIssue, error) {
+	if m.SearchIssuesFunc != nil {
+		return m.SearchIssuesFunc(ctx, query)
+	}
+	return nil, nil
+}
+
+func (m *MockMulticaClient) HasActiveRuns(ctx context.Context, issueID string) (bool, error) {
+	if m.HasActiveRunsFunc != nil {
+		return m.HasActiveRunsFunc(ctx, issueID)
+	}
+	return false, nil
+}
+
+func (m *MockMulticaClient) ListComments(ctx context.Context, issueID string) ([]multicaComment, error) {
+	if m.ListCommentsFunc != nil {
+		return m.ListCommentsFunc(ctx, issueID)
+	}
+	return nil, nil
+}
+
+func (m *MockMulticaClient) AddComment(ctx context.Context, issueID, content, idempotencyKey string) error {
+	if m.AddCommentFunc != nil {
+		return m.AddCommentFunc(ctx, issueID, content, idempotencyKey)
+	}
+	return nil
+}
+
+func (m *MockMulticaClient) SetMetadata(ctx context.Context, issueID, key, value string) error {
+	if m.SetMetadataFunc != nil {
+		return m.SetMetadataFunc(ctx, issueID, key, value)
+	}
+	return nil
 }
 
 type MockGHClient struct {
@@ -118,7 +163,6 @@ func statusOptions() map[string]FieldOption {
 		statusToArchive:       {FieldID: "field-123", OptionID: "option-archive", FieldName: statusFieldName},
 		statusWaitingOnAuthor: {FieldID: "field-123", OptionID: "option-waiting", FieldName: statusFieldName},
 		statusNeedsReviewer:   {FieldID: "field-123", OptionID: "option-needs", FieldName: statusFieldName},
-		statusWIP:             {FieldID: "field-123", OptionID: "option-wip", FieldName: statusFieldName},
 	}
 }
 

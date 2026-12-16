@@ -199,6 +199,18 @@ func parsePullNumber(s string) int {
 	return n
 }
 
+func parseOwnerAndRepo(urlStr string) (owner, repo string, ok bool) {
+	parsedURL, err := url.Parse(urlStr)
+	if err != nil {
+		return "", "", false
+	}
+	parts := strings.Split(parsedURL.Path, "/")
+	if len(parts) < 3 {
+		return "", "", false
+	}
+	return parts[1], parts[2], true
+}
+
 func isTransientError(err error) bool {
 	if err == nil {
 		return false
@@ -669,6 +681,7 @@ func (c *RealGHClient) getOpenPulls(ctx context.Context, owner, name, repo strin
 						UpdatedAt      time.Time
 						ReviewDecision string
 						Mergeable      string
+						HeadRefOid     string
 						Author         actor
 						Labels         struct {
 							Nodes []struct {
@@ -697,6 +710,9 @@ func (c *RealGHClient) getOpenPulls(ctx context.Context, owner, name, repo strin
 								SubmittedAt time.Time
 								State       string
 								Author      actor
+								Commit      *struct {
+									Oid string
+								}
 							}
 						} `graphql:"reviews(last: $commentLimit)"`
 					}
@@ -747,7 +763,11 @@ func (c *RealGHClient) getOpenPulls(ctx context.Context, owner, name, repo strin
 				if r.State == "PENDING" {
 					continue
 				}
-				timed = append(timed, timedEvent{r.SubmittedAt, CommentEvent{Login: r.Author.Login, IsBot: !r.Author.isHuman(), At: r.SubmittedAt, State: r.State}})
+				var commitOID string
+				if r.Commit != nil {
+					commitOID = r.Commit.Oid
+				}
+				timed = append(timed, timedEvent{r.SubmittedAt, CommentEvent{Login: r.Author.Login, IsBot: !r.Author.isHuman(), At: r.SubmittedAt, State: r.State, CommitOID: commitOID}})
 			}
 			// Stable: a review and a comment can share a timestamp, and an unstable
 			// sort could flip which one is "last speaker" between runs.
@@ -775,6 +795,7 @@ func (c *RealGHClient) getOpenPulls(ctx context.Context, owner, name, repo strin
 				CIState:        ciState,
 				Conversation:   conversation,
 				Mergeable:      pr.Mergeable,
+				HeadRefOid:     pr.HeadRefOid,
 				LastCommitAt:   lastCommitAt,
 				Labels:         labels,
 			})
