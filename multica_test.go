@@ -106,7 +106,7 @@ func TestNeedsReReview(t *testing.T) {
 				},
 			},
 			wantOK:      true,
-			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, LastReviewCommit: oldSHA},
+			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, HasNewCommit: true, LastReviewCommit: oldSHA},
 		},
 		{
 			name: "team review already on head SHA with no post-review activity does not trigger",
@@ -130,10 +130,10 @@ func TestNeedsReReview(t *testing.T) {
 				},
 			},
 			wantOK:      true,
-			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, LastReviewCommit: oldSHA},
+			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, HasNewCommit: true, LastReviewCommit: oldSHA},
 		},
 		{
-			name: "author inline reply review on new head SHA does not mask old team review",
+			name: "author inline reply review on new head SHA triggers combined commit and comment",
 			pr: PullRequestDetail{
 				Author:     "author",
 				HeadRefOid: newSHA,
@@ -142,8 +142,14 @@ func TestNeedsReReview(t *testing.T) {
 					rev(base.Add(time.Hour), "author", "COMMENTED", newSHA),
 				},
 			},
-			wantOK:      true,
-			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, LastReviewCommit: oldSHA},
+			wantOK: true,
+			wantTrigger: reReviewTrigger{
+				Reason:           "new-commit+author-comment",
+				Key:              newSHA + "@" + base.Add(time.Hour).UTC().Format(time.RFC3339),
+				HasNewCommit:     true,
+				LastReviewCommit: oldSHA,
+				ActivityAt:       base.Add(time.Hour),
+			},
 		},
 		{
 			name: "comment-only team interaction without formal review does not trigger",
@@ -167,7 +173,7 @@ func TestNeedsReReview(t *testing.T) {
 				},
 			},
 			wantOK:      true,
-			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, LastReviewCommit: oldSHA},
+			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, HasNewCommit: true, LastReviewCommit: oldSHA},
 		},
 		{
 			name: "conflicting PR is skipped",
@@ -214,7 +220,7 @@ func TestNeedsReReview(t *testing.T) {
 				},
 			},
 			wantOK:      true,
-			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, LastReviewCommit: ""},
+			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, HasNewCommit: true, LastReviewCommit: ""},
 		},
 		{
 			name: "newest team review matches head SHA even if earlier team review was old",
@@ -352,6 +358,19 @@ func TestNeedsReReview(t *testing.T) {
 			},
 			wantOK: false,
 		},
+		{
+			name: "new commit plus later author comment after APPROVED does not attach author-comment",
+			pr: PullRequestDetail{
+				Author:     "author",
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewApproved, oldSHA),
+					at(base.Add(time.Hour), "author"),
+				},
+			},
+			wantOK:      true,
+			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, HasNewCommit: true, LastReviewCommit: oldSHA},
+		},
 	}
 
 	for _, tc := range tests {
@@ -359,6 +378,7 @@ func TestNeedsReReview(t *testing.T) {
 			gotTrigger, gotOK := needsReReview(tc.pr, myTeam)
 			if gotOK != tc.wantOK || gotTrigger.Reason != tc.wantTrigger.Reason ||
 				gotTrigger.Key != tc.wantTrigger.Key ||
+				gotTrigger.HasNewCommit != tc.wantTrigger.HasNewCommit ||
 				gotTrigger.LastReviewCommit != tc.wantTrigger.LastReviewCommit ||
 				!gotTrigger.ActivityAt.Equal(tc.wantTrigger.ActivityAt) {
 				t.Errorf("needsReReview() = (%+v, %v), want (%+v, %v)", gotTrigger, gotOK, tc.wantTrigger, tc.wantOK)
@@ -487,9 +507,33 @@ func TestAgentAlreadyChecked(t *testing.T) {
 		},
 		{
 			name:    "new-commit trigger still checks SHA mention",
-			trigger: reReviewTrigger{Reason: "new-commit", Key: headSHA},
+			trigger: reReviewTrigger{Reason: "new-commit", Key: headSHA, HasNewCommit: true},
 			comments: []multicaComment{
 				{AuthorType: "agent", Content: "Reviewed at " + headSHA[:8], CreatedAt: activityAt.Add(-time.Hour)},
+			},
+			want: true,
+		},
+		{
+			name:    "combined trigger (#6623): agent reviewed headSHA before author comment returns false",
+			trigger: reReviewTrigger{Reason: "new-commit+author-comment", Key: nonCodeTrigger.Key, HasNewCommit: true, ActivityAt: activityAt},
+			comments: []multicaComment{
+				{AuthorType: "agent", Content: "Rechecked at " + headSHA, CreatedAt: activityAt.Add(-7 * time.Minute)},
+			},
+			want: false,
+		},
+		{
+			name:    "combined trigger (reverse order): agent comment after activityAt without headSHA returns false",
+			trigger: reReviewTrigger{Reason: "new-commit+author-comment", Key: nonCodeTrigger.Key, HasNewCommit: true, ActivityAt: activityAt},
+			comments: []multicaComment{
+				{AuthorType: "agent", Content: "Re-checked old commit.", CreatedAt: activityAt.Add(time.Minute)},
+			},
+			want: false,
+		},
+		{
+			name:    "combined trigger satisfied when SHA mentioned and agent comment after activityAt",
+			trigger: reReviewTrigger{Reason: "new-commit+author-comment", Key: nonCodeTrigger.Key, HasNewCommit: true, ActivityAt: activityAt},
+			comments: []multicaComment{
+				{AuthorType: "agent", Content: "Rechecked at " + headSHA, CreatedAt: activityAt.Add(time.Minute)},
 			},
 			want: true,
 		},
@@ -516,7 +560,10 @@ printf '\n' >> "$MULTICA_LOG"
 case "$1 $2 $3" in
   "issue search "*)
     echo "warning on stderr" >&2
-    printf '{"issues":[{"id":"iss-1","identifier":"KUB-1","title":"kubescape 6889","status":"in_review","created_at":"2026-12-16T10:00:00Z","updated_at":"2026-12-16T12:00:00Z","metadata":{"triage_last_rereview_sha":"oldsha"}}]}'
+    printf '{"issues":[{"id":"iss-1","identifier":"KUB-1","title":"kubescape 6889","status":"in_review","created_at":"2026-12-16T10:00:00Z","updated_at":"2026-12-16T12:00:00Z","metadata":{}}]}'
+    ;;
+  "issue get "*)
+    printf '{"id":"iss-1","identifier":"KUB-1","title":"kubescape 6889","status":"in_review","created_at":"2026-12-16T10:00:00Z","updated_at":"2026-12-16T12:00:00Z","metadata":{"triage_last_rereview_sha":"oldsha"}}'
     ;;
   "issue runs iss-empty")
     printf '[]'
@@ -546,8 +593,16 @@ esac
 	if err != nil {
 		t.Fatalf("SearchIssues() error = %v", err)
 	}
-	if len(issues) != 1 || issues[0].ID != "iss-1" || issues[0].Identifier != "KUB-1" || issues[0].Metadata[multicaReReviewMetaKey] != "oldsha" {
+	if len(issues) != 1 || issues[0].ID != "iss-1" || issues[0].Identifier != "KUB-1" {
 		t.Fatalf("unexpected search issues: %+v", issues)
+	}
+
+	gotIssue, err := client.GetIssue(t.Context(), "iss-1")
+	if err != nil {
+		t.Fatalf("GetIssue() error = %v", err)
+	}
+	if gotIssue.ID != "iss-1" || gotIssue.Metadata[multicaReReviewMetaKey] != "oldsha" {
+		t.Fatalf("unexpected GetIssue result: %+v", gotIssue)
 	}
 
 	busy, err := client.HasActiveRuns(t.Context(), "iss-empty")
@@ -578,6 +633,7 @@ esac
 	lines := strings.Split(strings.TrimSuffix(string(logged), "\n"), "\n")
 	wantLines := []string{
 		"issue\tsearch\tkubescape 6889\t--include-closed\t--output\tjson\t--limit\t20\t",
+		"issue\tget\tiss-1\t--output\tjson\t",
 		"issue\truns\tiss-empty\t--active\t--output\tjson\t",
 		"issue\truns\tiss-busy\t--active\t--output\tjson\t",
 		"issue\tcomment\tlist\tiss-1\t--output\tjson\t",

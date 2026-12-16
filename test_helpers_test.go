@@ -15,6 +15,7 @@ import (
 type MockMulticaClient struct {
 	CreateIssueFunc   func(ctx context.Context, repoName, prNumber, fullURL string) error
 	SearchIssuesFunc  func(ctx context.Context, query string) ([]multicaIssue, error)
+	GetIssueFunc      func(ctx context.Context, issueID string) (multicaIssue, error)
 	HasActiveRunsFunc func(ctx context.Context, issueID string) (bool, error)
 	ListCommentsFunc  func(ctx context.Context, issueID string) ([]multicaComment, error)
 	AddCommentFunc    func(ctx context.Context, issueID, content, idempotencyKey string) error
@@ -33,6 +34,13 @@ func (m *MockMulticaClient) SearchIssues(ctx context.Context, query string) ([]m
 		return m.SearchIssuesFunc(ctx, query)
 	}
 	return nil, nil
+}
+
+func (m *MockMulticaClient) GetIssue(ctx context.Context, issueID string) (multicaIssue, error) {
+	if m.GetIssueFunc != nil {
+		return m.GetIssueFunc(ctx, issueID)
+	}
+	return multicaIssue{}, nil
 }
 
 func (m *MockMulticaClient) HasActiveRuns(ctx context.Context, issueID string) (bool, error) {

@@ -769,28 +769,47 @@ func TestTriggerReReviews(t *testing.T) {
 	newSHA8 := "8888888888888888888888888888888888888888"
 	bodyEditSHA := "de265a750e6f51f6b580774a7d20d9cf362b5e35"
 	commentCheckedSHA := "ab12cd34ef567890ab12cd34ef567890ab12cd34"
+	combinedSHA := "0d134f44b4b493626926ec5333981e638a464fa3"
 	editAt := base.Add(2 * time.Hour)
 	commentAt := base.Add(3 * time.Hour)
+	combinedCommentAt := base.Add(4 * time.Hour)
 	bodyEditKey := bodyEditSHA + "@" + editAt.UTC().Format(time.RFC3339)
 	commentCheckedKey := commentCheckedSHA + "@" + commentAt.UTC().Format(time.RFC3339)
+	combinedKey := combinedSHA + "@" + combinedCommentAt.UTC().Format(time.RFC3339)
 
 	mockMultica := func(onAdd func(issueID, content, key string), onMeta func(issueID, key, val string), onRuns, onComments func(string)) *MockMulticaClient {
 		issuesByTitle := map[string][]multicaIssue{
-			"repo1 1": {{ID: "iss-1", Identifier: "KUB-1", Title: "repo1 1", Status: "in_review"}},
-			"repo1 2": {{ID: "iss-2", Identifier: "KUB-2", Title: "repo1 2", Status: "done"}},
-			"repo1 3": {{ID: "iss-3", Identifier: "KUB-3", Title: "repo1 3", Status: "in_review", Metadata: map[string]any{multicaReReviewMetaKey: newSHA3}}},
-			"repo1 4": {{ID: "iss-4", Identifier: "KUB-4", Title: "repo1 4", Status: "in_review"}},
-			"repo1 5": {{ID: "iss-5", Identifier: "KUB-5", Title: "repo1 5", Status: "in_review"}},
-			"repo1 6": {{ID: "iss-6", Identifier: "KUB-6", Title: "repo1 6", Status: "in_progress"}},
+			"repo1 1":  {{ID: "iss-1", Identifier: "KUB-1", Title: "repo1 1", Status: "in_review"}},
+			"repo1 2":  {{ID: "iss-2", Identifier: "KUB-2", Title: "repo1 2", Status: "done"}},
+			"repo1 3":  {{ID: "iss-3", Identifier: "KUB-3", Title: "repo1 3", Status: "in_review", Metadata: map[string]any{multicaReReviewMetaKey: newSHA3}}},
+			"repo1 4":  {{ID: "iss-4", Identifier: "KUB-4", Title: "repo1 4", Status: "in_review"}},
+			"repo1 5":  {{ID: "iss-5", Identifier: "KUB-5", Title: "repo1 5", Status: "in_review"}},
+			"repo1 6":  {{ID: "iss-6", Identifier: "KUB-6", Title: "repo1 6", Status: "in_progress"}},
 			"repo1 7":  {{ID: "iss-7", Identifier: "KUB-7", Title: "repo1 7", Status: "todo"}},
 			"repo1 8":  {{ID: "iss-8", Identifier: "KUB-8", Title: "repo1 8", Status: "backlog"}},
 			"repo1 14": {{ID: "iss-14", Identifier: "KUB-14", Title: "repo1 14", Status: "in_review"}},
 			"repo1 15": {{ID: "iss-15", Identifier: "KUB-15", Title: "repo1 15", Status: "in_review"}},
+			"repo1 16": {{ID: "iss-16", Identifier: "KUB-16", Title: "repo1 16", Status: "in_review"}},
+		}
+		issuesByID := map[string]multicaIssue{}
+		for _, list := range issuesByTitle {
+			for _, iss := range list {
+				issuesByID[iss.ID] = iss
+			}
 		}
 
 		return &MockMulticaClient{
 			SearchIssuesFunc: func(ctx context.Context, query string) ([]multicaIssue, error) {
-				return issuesByTitle[query], nil
+				// Mirror real `multica issue search`, which omits persisted metadata.
+				var stripped []multicaIssue
+				for _, iss := range issuesByTitle[query] {
+					iss.Metadata = map[string]any{}
+					stripped = append(stripped, iss)
+				}
+				return stripped, nil
+			},
+			GetIssueFunc: func(ctx context.Context, issueID string) (multicaIssue, error) {
+				return issuesByID[issueID], nil
 			},
 			HasActiveRunsFunc: func(ctx context.Context, issueID string) (bool, error) {
 				if onRuns != nil {
@@ -811,6 +830,9 @@ func TestTriggerReReviews(t *testing.T) {
 				case "iss-15":
 					// Newer agent comment after commentAt DOES count as already checked and backfills metadata.
 					return []multicaComment{{AuthorType: "agent", Content: "Re-reviewed author response.", CreatedAt: commentAt.Add(time.Minute)}}, nil
+				case "iss-16":
+					// #6623 case: agent rechecked combinedSHA BEFORE author commented at combinedCommentAt.
+					return []multicaComment{{AuthorType: "agent", Content: "Rechecked at `" + combinedSHA + "`", CreatedAt: combinedCommentAt.Add(-7 * time.Minute)}}, nil
 				}
 				return nil, nil
 			},
@@ -880,6 +902,15 @@ func TestTriggerReReviews(t *testing.T) {
 				{Login: "external", At: commentAt},
 			},
 		}, // same commit + author comment, already has agent comment after commentAt -> already-requested + backfill
+		prURL(16): PullRequestDetail{
+			URL:        prURL(16),
+			Author:     "external",
+			HeadRefOid: combinedSHA,
+			Conversation: []CommentEvent{
+				{Login: "matthyx", At: base, State: reviewChangesRequested, CommitOID: oldSHA},
+				{Login: "external", At: combinedCommentAt},
+			},
+		}, // #6623: new commit already mentioned before combinedCommentAt, then author commented -> comment
 	}
 	prItems := []ProjectItem{
 		{ID: "item-11", URL: prURL(11), StatusName: statusToArchive},
@@ -932,8 +963,9 @@ func TestTriggerReReviews(t *testing.T) {
 			"iss-1":  "triage-rereview-" + newSHA1,
 			"iss-2":  "triage-rereview-" + newSHA2,
 			"iss-14": "triage-rereview-" + bodyEditKey,
+			"iss-16": "triage-rereview-" + combinedKey,
 		}
-		if len(added) != len(wantAdded) || added["iss-1"] != wantAdded["iss-1"] || added["iss-2"] != wantAdded["iss-2"] || added["iss-14"] != wantAdded["iss-14"] {
+		if len(added) != len(wantAdded) || added["iss-1"] != wantAdded["iss-1"] || added["iss-2"] != wantAdded["iss-2"] || added["iss-14"] != wantAdded["iss-14"] || added["iss-16"] != wantAdded["iss-16"] {
 			t.Errorf("added comments = %+v, want %+v", added, wantAdded)
 		}
 
@@ -943,8 +975,9 @@ func TestTriggerReReviews(t *testing.T) {
 			"iss-5":  newSHA5, // backfilled
 			"iss-14": bodyEditKey,
 			"iss-15": commentCheckedKey, // backfilled
+			"iss-16": combinedKey,
 		}
-		if len(metas) != len(wantMetas) || metas["iss-1"] != wantMetas["iss-1"] || metas["iss-2"] != wantMetas["iss-2"] || metas["iss-5"] != wantMetas["iss-5"] || metas["iss-14"] != wantMetas["iss-14"] || metas["iss-15"] != wantMetas["iss-15"] {
+		if len(metas) != len(wantMetas) || metas["iss-1"] != wantMetas["iss-1"] || metas["iss-2"] != wantMetas["iss-2"] || metas["iss-5"] != wantMetas["iss-5"] || metas["iss-14"] != wantMetas["iss-14"] || metas["iss-15"] != wantMetas["iss-15"] || metas["iss-16"] != wantMetas["iss-16"] {
 			t.Errorf("metadata writes = %+v, want %+v", metas, wantMetas)
 		}
 
@@ -952,7 +985,7 @@ func TestTriggerReReviews(t *testing.T) {
 			t.Errorf("iss-3 with matching metadata must skip runs/comments checks, got runs=%v comments=%v", checkedRuns, checkedComments)
 		}
 
-		wantSummary := "rereview: 11 candidates, 3 commented, 3 already-requested, 1 active-run, 1 no-ticket, 3 skipped-status, 0 errors"
+		wantSummary := "rereview: 12 candidates, 4 commented, 3 already-requested, 1 active-run, 1 no-ticket, 3 skipped-status, 0 errors"
 		if !strings.Contains(out, wantSummary) {
 			t.Errorf("expected summary %q in output:\n%s", wantSummary, out)
 		}
@@ -964,6 +997,9 @@ func TestTriggerReReviews(t *testing.T) {
 		}
 		if !strings.Contains(out, `commented "check again" on multica issue KUB-14 for pr `+prURL(14)) {
 			t.Errorf("expected log for description-edited PR KUB-14, got:\n%s", out)
+		}
+		if !strings.Contains(out, `commented "check again" on multica issue KUB-16 for pr `+prURL(16)) {
+			t.Errorf("expected log for combined PR KUB-16, got:\n%s", out)
 		}
 	})
 
@@ -985,7 +1021,7 @@ func TestTriggerReReviews(t *testing.T) {
 		if writes != 0 {
 			t.Errorf("expected 0 writes in dry run, got %d", writes)
 		}
-		wantSummary := "rereview: 11 candidates, 3 would-comment, 3 already-requested, 1 active-run, 1 no-ticket, 3 skipped-status, 0 errors"
+		wantSummary := "rereview: 12 candidates, 4 would-comment, 3 already-requested, 1 active-run, 1 no-ticket, 3 skipped-status, 0 errors"
 		if !strings.Contains(out, wantSummary) {
 			t.Errorf("expected dry-run summary %q in output:\n%s", wantSummary, out)
 		}

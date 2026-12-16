@@ -51,6 +51,7 @@ func parsePRRepoAndNumber(urlStr string) (repo string, number string, ok bool) {
 type MulticaClient interface {
 	CreateIssue(ctx context.Context, repoName, prNumber, fullURL string) error
 	SearchIssues(ctx context.Context, query string) ([]multicaIssue, error)
+	GetIssue(ctx context.Context, issueID string) (multicaIssue, error)
 	HasActiveRuns(ctx context.Context, issueID string) (bool, error)
 	ListComments(ctx context.Context, issueID string) ([]multicaComment, error)
 	AddComment(ctx context.Context, issueID, content, idempotencyKey string) error
@@ -112,6 +113,18 @@ func (c *RealMulticaClient) SearchIssues(ctx context.Context, query string) ([]m
 	return resp.Issues, nil
 }
 
+func (c *RealMulticaClient) GetIssue(ctx context.Context, issueID string) (multicaIssue, error) {
+	out, err := runMulticaOutput(ctx, "issue", "get", issueID, "--output", "json")
+	if err != nil {
+		return multicaIssue{}, err
+	}
+	var issue multicaIssue
+	if err := json.Unmarshal(out, &issue); err != nil {
+		return multicaIssue{}, fmt.Errorf("decode multica issue output: %w", err)
+	}
+	return issue, nil
+}
+
 func (c *RealMulticaClient) HasActiveRuns(ctx context.Context, issueID string) (bool, error) {
 	out, err := runMulticaOutput(ctx, "issue", "runs", issueID, "--active", "--output", "json")
 	if err != nil {
@@ -171,10 +184,11 @@ func latestTeamReview(events []CommentEvent, team []string) (CommentEvent, bool)
 }
 
 type reReviewTrigger struct {
-	Reason           string    // "new-commit", "description-edited", or "author-comment"
-	Key              string    // dedupe/idempotency key: headSHA for new-commit, "<headSHA>@<RFC3339>" otherwise
+	Reason           string    // "new-commit", "description-edited", "author-comment", or "new-commit+<activity>"
+	Key              string    // dedupe/idempotency key: headSHA or "<headSHA>@<RFC3339>"
+	HasNewCommit     bool      // true when headRefOid differs from latest team formal review commit
 	LastReviewCommit string    // latest team formal review's commit OID
-	ActivityAt       time.Time // non-zero for description-edited / author-comment
+	ActivityAt       time.Time // non-zero when a non-code author update occurred after last team activity
 }
 
 // latestTeamActivityAt returns the newest timestamp across all non-bot reviews
@@ -208,44 +222,52 @@ func needsReReview(pr PullRequestDetail, team []string) (reReviewTrigger, bool) 
 	if !found {
 		return reReviewTrigger{}, false
 	}
-	if lastRev.CommitOID != pr.HeadRefOid {
-		return reReviewTrigger{
-			Reason:           "new-commit",
-			Key:              pr.HeadRefOid,
-			LastReviewCommit: lastRev.CommitOID,
-		}, true
-	}
-	if lastRev.State == reviewApproved {
-		return reReviewTrigger{}, false
-	}
 
-	since := lastRev.At
-	if teamAt := latestTeamActivityAt(pr.Conversation, team); teamAt.After(since) {
-		since = teamAt
-	}
+	hasNewCommit := lastRev.CommitOID != pr.HeadRefOid
 
 	var activityAt time.Time
-	var reason string
-	if !pr.LastAuthorBodyEditAt.IsZero() && pr.LastAuthorBodyEditAt.After(since) {
-		activityAt = pr.LastAuthorBodyEditAt
-		reason = "description-edited"
-	}
-	for _, e := range pr.Conversation {
-		if e.IsBot || isBotLogin(e.Login) || pr.Author == "" || e.Login != pr.Author || !e.At.After(since) {
-			continue
+	var activityReason string
+	if lastRev.State != reviewApproved {
+		since := lastRev.At
+		if teamAt := latestTeamActivityAt(pr.Conversation, team); teamAt.After(since) {
+			since = teamAt
 		}
-		if reason == "" || !e.At.Before(activityAt) {
-			activityAt = e.At
-			reason = "author-comment"
+		if !pr.LastAuthorBodyEditAt.IsZero() && pr.LastAuthorBodyEditAt.After(since) {
+			activityAt = pr.LastAuthorBodyEditAt
+			activityReason = "description-edited"
+		}
+		for _, e := range pr.Conversation {
+			if e.IsBot || isBotLogin(e.Login) || pr.Author == "" || e.Login != pr.Author || !e.At.After(since) {
+				continue
+			}
+			if activityReason == "" || !e.At.Before(activityAt) {
+				activityAt = e.At
+				activityReason = "author-comment"
+			}
 		}
 	}
-	if reason == "" {
+
+	if !hasNewCommit && activityReason == "" {
 		return reReviewTrigger{}, false
+	}
+
+	reason := activityReason
+	switch {
+	case hasNewCommit && activityReason == "":
+		reason = "new-commit"
+	case hasNewCommit && activityReason != "":
+		reason = "new-commit+" + activityReason
+	}
+
+	key := pr.HeadRefOid
+	if !activityAt.IsZero() {
+		key = fmt.Sprintf("%s@%s", pr.HeadRefOid, activityAt.UTC().Format(time.RFC3339))
 	}
 
 	return reReviewTrigger{
 		Reason:           reason,
-		Key:              fmt.Sprintf("%s@%s", pr.HeadRefOid, activityAt.UTC().Format(time.RFC3339)),
+		Key:              key,
+		HasNewCommit:     hasNewCommit,
 		LastReviewCommit: lastRev.CommitOID,
 		ActivityAt:       activityAt,
 	}, true
@@ -331,10 +353,16 @@ func agentCommentAfter(comments []multicaComment, since time.Time) bool {
 }
 
 func agentAlreadyChecked(comments []multicaComment, headSHA string, trigger reReviewTrigger) bool {
-	if !trigger.ActivityAt.IsZero() {
-		return agentCommentAfter(comments, trigger.ActivityAt)
+	if !trigger.HasNewCommit && trigger.ActivityAt.IsZero() {
+		return false
 	}
-	return agentCommentMentionsSHA(comments, headSHA)
+	if trigger.HasNewCommit && !agentCommentMentionsSHA(comments, headSHA) {
+		return false
+	}
+	if !trigger.ActivityAt.IsZero() && !agentCommentAfter(comments, trigger.ActivityAt) {
+		return false
+	}
+	return true
 }
 
 func shortSHA(sha string) string {

@@ -622,11 +622,26 @@ func reReviewPR(ctx context.Context, multica MulticaClient, pr PullRequestDetail
 		return reReviewSkippedStatus
 	}
 
+	ticketRef := cmp.Or(issue.Identifier, issue.ID)
+
+	// Search results strip metadata; fetch the full issue so triage_last_rereview_sha works.
+	fullIssue, err := multica.GetIssue(ctx, issue.ID)
+	if err != nil {
+		fmt.Printf("error fetching multica issue %s (%s): %v\n", ticketRef, pr.URL, err)
+		return reReviewError
+	}
+	if fullIssue.ID != "" {
+		issue = fullIssue
+		ticketRef = cmp.Or(issue.Identifier, issue.ID)
+		switch issue.Status {
+		case "todo", "in_progress", "backlog":
+			return reReviewSkippedStatus
+		}
+	}
+
 	if lastKey, ok := issue.Metadata[multicaReReviewMetaKey].(string); ok && lastKey == trigger.Key {
 		return reReviewAlreadyRequested
 	}
-
-	ticketRef := cmp.Or(issue.Identifier, issue.ID)
 
 	active, err := multica.HasActiveRuns(ctx, issue.ID)
 	if err != nil {
@@ -651,11 +666,16 @@ func reReviewPR(ctx context.Context, multica MulticaClient, pr PullRequestDetail
 		return reReviewAlreadyRequested
 	}
 
+	shortHead := shortSHA(pr.HeadRefOid)
+	shortRev := cmp.Or(shortSHA(trigger.LastReviewCommit), "unknown")
 	var detail string
-	if trigger.ActivityAt.IsZero() {
-		detail = fmt.Sprintf("head %s, last review %s", shortSHA(pr.HeadRefOid), cmp.Or(shortSHA(trigger.LastReviewCommit), "unknown"))
-	} else {
-		detail = fmt.Sprintf("%s at %s on head %s", trigger.Reason, trigger.ActivityAt.UTC().Format(time.RFC3339), shortSHA(pr.HeadRefOid))
+	switch {
+	case trigger.HasNewCommit && trigger.ActivityAt.IsZero():
+		detail = fmt.Sprintf("head %s, last review %s", shortHead, shortRev)
+	case !trigger.HasNewCommit && !trigger.ActivityAt.IsZero():
+		detail = fmt.Sprintf("%s at %s on head %s", trigger.Reason, trigger.ActivityAt.UTC().Format(time.RFC3339), shortHead)
+	default:
+		detail = fmt.Sprintf("%s at %s on head %s, last review %s", trigger.Reason, trigger.ActivityAt.UTC().Format(time.RFC3339), shortHead, shortRev)
 	}
 
 	if dryRun {
