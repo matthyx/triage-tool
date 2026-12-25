@@ -56,16 +56,19 @@ type PullRequestDetail struct {
 	URL            string
 	Title          string
 	Repository     string
-	Author         string
-	IsDraft        bool
-	UpdatedAt      time.Time
-	ReviewDecision string
-	CIState        string
-	Conversation   []CommentEvent // oldest first
+	Author               string
+	AuthorIsBot          bool
+	CreatedAt            time.Time
+	IsDraft              bool
+	UpdatedAt            time.Time
+	ReviewDecision       string
+	CIState              string
+	Conversation         []CommentEvent // oldest first
 	Mergeable            string         // MergeableState: "MERGEABLE" | "CONFLICTING" | "UNKNOWN" | ""
 	HeadRefOid           string         // SHA of the PR's current head commit
 	LastCommitAt         time.Time      // committedDate of the PR tip commit; zero when absent
 	LastAuthorBodyEditAt time.Time      // newest PR body edit by pr.Author as a human user; zero when absent
+	HasPRLimitComment    bool           // true when a comment contains prLimitCommentMarker
 	Labels               []Label
 }
 

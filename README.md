@@ -86,6 +86,13 @@ visible in the fetched conversation window, the PR is pinned conservatively.
 | `would remove "needs-rebase" label from <url>` | Same, under `TRIAGE_ROUTING_DRY_RUN`. |
 | `commented "check again" on multica issue <id> for pr <url> (...)` | Re-review requested on an existing Multica ticket. |
 | `would comment "check again" on multica issue <id> for pr <url> (...)` | Same, under `TRIAGE_REREVIEW_DRY_RUN`. |
+| `deferred untracked pulls (draft/conflicting): <n>` | Untracked draft or merge-conflicting PRs held off the PR board until ready. |
+| `created multica issue for pr <url>` | Multica review ticket created for a newly tracked PR. |
+| `would create multica issue for pr <url>` | Same, under `TRIAGE_MULTICA_DRY_RUN`. |
+| `promoted multica issue for pr <url>` | Multica review ticket created for a previously PR-limit-held PR once back within the cap. |
+| `would promote multica issue for pr <url>` | Same, under `TRIAGE_MULTICA_DRY_RUN`. |
+| `commented pr-limit on <url> (<n> open PRs by <author>, limit 5)` | One-time GitHub comment posted when a contributor exceeds the 5-open-PR cap. |
+| `would comment pr-limit on <url> (<n> open PRs by <author>, limit 5)` | Same, under `TRIAGE_MULTICA_DRY_RUN`. |
 
 The `by-conflict` and `by-changes-requested` counters in the routing summary count
 **decisions, not mutations**, so they include PRs already sitting in the right column.
@@ -93,7 +100,24 @@ The `by-conflict` and `by-changes-requested` counters in the routing summary cou
 ## Multica PR reviews
 
 When an untracked PR from outside `myTeam` (without the `manual-review` label) is
-successfully added to the PR board, the tool creates a Multica task assigned to
+evaluated for automated review, the tool first applies pre-Multica gates:
+
+- **Drafts and merge conflicts:** Untracked PRs that are drafts or reported as
+  `CONFLICTING` are deferred from being added to the PR board (and do not open a Multica
+  ticket) until they leave draft and resolve conflicts. Conflicting PRs still receive the
+  `needs-rebase` label and still count toward their author's open PR total.
+- **Per-contributor open PR cap (5 org-wide):** For non-team, non-bot contributors (bots
+  such as `dependabot[bot]` are exempt), all open PRs across the `kubescape` organization
+  are ordered oldest-first (by creation time, then URL). Only the oldest 5 open PRs are
+  eligible for automated Multica tickets. Newer PRs beyond slot 5 are still tracked on the
+  PR board, do not open a Multica ticket, and receive a one-time GitHub comment marked
+  with `<!-- triage-tool:pr-limit -->` explaining the cap and linking `#kubescape-dev`.
+- **Automatic promotion:** When earlier PRs are merged or closed and a previously held PR
+  (marked with `<!-- triage-tool:pr-limit -->`) moves into the author's oldest 5 open PRs,
+  the next run searches Multica and creates its review ticket if none exists yet (and no
+  formal `myTeam` review has been submitted).
+
+For eligible PRs, the tool creates a Multica task assigned to
 `Codex`. Its review instructions live in
 [`prompts/pr-review.tmpl`](prompts/pr-review.tmpl), a Go text template with a `PRURL`
 field. Edit this file to change the review policy, then rebuild with `go build .`.
@@ -130,6 +154,7 @@ Comments use `--idempotency-key triage-rereview-<key>` and record `triage_last_r
 | --- | --- |
 | `GITHUB_TOKEN` | **Required.** Token for the GraphQL API. Also read from a `.env` file. |
 | `TRIAGE_ROUTING_DRY_RUN` | When set to any non-empty value, board routing and label management run in dry-run mode and log intended mutations without writing to GitHub. |
+| `TRIAGE_MULTICA_DRY_RUN` | When set to any non-empty value, Multica ticket creation, promotion, and GitHub PR-limit comments run in dry-run mode and log intended actions without writing to Multica or GitHub. |
 | `TRIAGE_REREVIEW_DRY_RUN` | When set to any non-empty value, Multica re-review checks run in dry-run mode and log intended `"check again"` comments without writing comments or metadata to Multica. |
 | `TRIAGE_CONCURRENCY` | Maximum concurrent workers for API operations (defaults to `min(8, max(1, GOMAXPROCS*2))`). |
 

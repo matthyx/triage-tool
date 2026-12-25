@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -16,6 +17,9 @@ const (
 	multicaReReviewComment   = "check again"
 	multicaReReviewMetaKey   = "triage_last_rereview_sha"
 	multicaReReviewDryRunEnv = "TRIAGE_REREVIEW_DRY_RUN"
+	multicaDryRunEnv         = "TRIAGE_MULTICA_DRY_RUN"
+	maxOpenPRsPerContributor = 5
+	prLimitCommentMarker     = "<!-- triage-tool:pr-limit -->"
 )
 
 type multicaIssue struct {
@@ -210,6 +214,49 @@ func latestTeamActivityAt(events []CommentEvent, team []string) time.Time {
 // re-reviews should be skipped for pr.
 func skipMulticaReview(pr PullRequestDetail, team []string) bool {
 	return slices.Contains(team, pr.Author) || pr.HasLabel(labelManualReview)
+}
+
+type contributorPRSlot struct {
+	Rank  int // 0-based position among the author's open PRs, oldest first
+	Total int // total open PRs by this author across the org
+}
+
+func isCappedContributor(pr PullRequestDetail, team []string) bool {
+	return pr.Author != "" && !slices.Contains(team, pr.Author) && !pr.AuthorIsBot && !isBotLogin(pr.Author)
+}
+
+func computeContributorPRSlots(allPRDetails map[string]PullRequestDetail, team []string) map[string]contributorPRSlot {
+	byAuthor := make(map[string][]PullRequestDetail)
+	for _, pr := range allPRDetails {
+		if !isCappedContributor(pr, team) {
+			continue
+		}
+		byAuthor[pr.Author] = append(byAuthor[pr.Author], pr)
+	}
+
+	slots := make(map[string]contributorPRSlot)
+	for _, prs := range byAuthor {
+		slices.SortFunc(prs, func(a, b PullRequestDetail) int {
+			if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.URL, b.URL)
+		})
+		for i, pr := range prs {
+			slots[pr.URL] = contributorPRSlot{Rank: i, Total: len(prs)}
+		}
+	}
+	return slots
+}
+
+func formatPRLimitComment(openCount, limit int) string {
+	return fmt.Sprintf(`%s
+Thanks for contributing to Kubescape!
+
+You currently have **%d open pull requests** across the `+"`kubescape`"+` organization. To help maintainers review contributions carefully, automated review is queued once a contributor has more than **%d open PRs** at a time (oldest PRs are reviewed first).
+
+This PR will be picked up for review automatically once earlier PRs are merged or closed. In the meantime, please wait for review on your existing PRs before opening more—and if you aren't sure whether something is worth fixing, feel free to ask first in an issue or on the `+"`#kubescape-dev`"+` Slack channel.`,
+		prLimitCommentMarker, openCount, limit)
 }
 
 // needsReReview reports whether pr has new commits or post-review author

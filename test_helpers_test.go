@@ -87,6 +87,7 @@ type MockGHClient struct {
 	AddLabelToPRFunc             func(ctx context.Context, prID, labelID string) error
 	RemoveLabelFromPRFunc        func(ctx context.Context, prID, labelID string) error
 	EnsureRepoLabelFunc          func(ctx context.Context, repo, name, color, description string) (string, error)
+	AddCommentToPRFunc           func(ctx context.Context, prID, body string) error
 }
 
 func (m *MockGHClient) AddProjectItem(ctx context.Context, owner, board, url string) error {
@@ -162,6 +163,13 @@ func (m *MockGHClient) EnsureRepoLabel(ctx context.Context, repo, name, color, d
 		return m.EnsureRepoLabelFunc(ctx, repo, name, color, description)
 	}
 	return "label-id-" + name, nil
+}
+
+func (m *MockGHClient) AddCommentToPR(ctx context.Context, prID, body string) error {
+	if m.AddCommentToPRFunc != nil {
+		return m.AddCommentToPRFunc(ctx, prID, body)
+	}
+	return nil
 }
 
 // statusOptions is the well-formed board shape: all four routing options on one

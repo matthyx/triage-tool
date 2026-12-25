@@ -545,6 +545,7 @@ func TestRealGHClient_GetIssuesAndPulls(t *testing.T) {
 											"url": "https://github.com/kubescape/kubescape/pull/101",
 											"title": "First PR",
 											"isDraft": false,
+											"createdAt": "2026-12-10T08:00:00Z",
 											"updatedAt": "2026-12-14T10:00:00Z",
 											"reviewDecision": "REVIEW_REQUIRED",
 											"mergeable": "MERGEABLE",
@@ -552,7 +553,7 @@ func TestRealGHClient_GetIssuesAndPulls(t *testing.T) {
 											"author": {"login": "alice", "__typename": "User"},
 											"labels": {"nodes": [{"id": "lbl-1", "name": "needs-rebase"}]},
 											"commits": {"nodes": [{"commit": {"committedDate": "2026-12-14T09:00:00Z", "statusCheckRollup": {"state": "SUCCESS"}}}]},
-											"comments": {"nodes": [{"createdAt": "2026-12-14T09:30:00Z", "author": {"login": "alice", "__typename": "User"}}]},
+											"comments": {"nodes": [{"createdAt": "2026-12-14T09:30:00Z", "author": {"login": "alice", "__typename": "User"}, "body": "hello\n` + prLimitCommentMarker + `"}]},
 											"reviews": {"nodes": [
 												{"submittedAt": null, "state": "PENDING", "author": {"login": "matthyx", "__typename": "User"}, "commit": {"oid": "pendingsha"}},
 												{"submittedAt": "2026-12-14T09:15:00Z", "state": "COMMENTED", "author": {"login": "coderabbitai", "__typename": "Bot"}, "commit": {"oid": "botrevsha123"}},
@@ -596,10 +597,11 @@ func TestRealGHClient_GetIssuesAndPulls(t *testing.T) {
 										"url": "https://github.com/kubescape/kubescape/pull/6764",
 										"title": "Second PR",
 										"isDraft": false,
+										"createdAt": "2026-12-12T11:00:00Z",
 										"updatedAt": "2026-12-14T18:54:07Z",
 										"reviewDecision": "REVIEW_REQUIRED",
 										"mergeable": "MERGEABLE",
-										"author": {"login": "vjkumar2756", "__typename": "User"},
+										"author": {"login": "dependabot", "__typename": "Bot"},
 										"labels": {"nodes": []},
 										"commits": {"nodes": []},
 										"comments": {"nodes": []},
@@ -665,16 +667,25 @@ func TestRealGHClient_GetIssuesAndPulls(t *testing.T) {
 		}
 
 		p0 := pulls[0]
+		wantCreatedAt := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
 		wantCommitAt := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
 		wantBodyEditAt := time.Date(2026, 12, 14, 9, 50, 0, 0, time.UTC)
 		if p0.Repository != "kubescape/kubescape" ||
 			p0.Author != "alice" ||
+			p0.AuthorIsBot ||
+			!p0.CreatedAt.Equal(wantCreatedAt) ||
+			!p0.HasPRLimitComment ||
 			p0.CIState != "SUCCESS" ||
 			p0.HeadRefOid != "headsha1234567890" ||
 			!p0.LastCommitAt.Equal(wantCommitAt) ||
 			!p0.LastAuthorBodyEditAt.Equal(wantBodyEditAt) ||
 			!slices.Equal(p0.Labels, []Label{{ID: "lbl-1", Name: "needs-rebase"}}) {
 			t.Errorf("unexpected PR[0] fields: %+v", p0)
+		}
+		p1 := pulls[1]
+		wantP1CreatedAt := time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC)
+		if !p1.AuthorIsBot || p1.HasPRLimitComment || !p1.CreatedAt.Equal(wantP1CreatedAt) {
+			t.Errorf("unexpected PR[1] fields: %+v", p1)
 		}
 		wantConv := []CommentEvent{
 			{Login: "coderabbitai", IsBot: true, At: time.Date(2026, 12, 14, 9, 15, 0, 0, time.UTC), State: "COMMENTED", CommitOID: "botrevsha123"},
@@ -763,5 +774,53 @@ func TestRealGHClient_GetRepositories(t *testing.T) {
 	want := []string{"kubescape/repo-issues", "kubescape/repo-prs"}
 	if !slices.Equal(got, want) {
 		t.Errorf("GetRepositories() = %v, want %v", got, want)
+	}
+}
+
+func TestRealGHClient_AddCommentToPR(t *testing.T) {
+	origRetrySleep := retrySleep
+	defer func() { retrySleep = origRetrySleep }()
+	retrySleep = func(time.Duration) {}
+
+	var attempts atomic.Int64
+	var gotQuery string
+	var gotInput map[string]any
+
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		gotQuery = req.Query
+		if input, ok := req.Variables["input"].(map[string]any); ok {
+			gotInput = input
+		}
+		if attempts.Add(1) == 1 {
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"addComment":{"clientMutationId":""}}}`))
+	}))
+
+	client := &RealGHClient{
+		v4Client: githubv4.NewEnterpriseClient("http://example.com/graphql", srv.Client()),
+	}
+
+	body := formatPRLimitComment(7, 5)
+	if err := client.AddCommentToPR(t.Context(), "pr-id-42", body); err != nil {
+		t.Fatalf("AddCommentToPR() error = %v", err)
+	}
+	if attempts.Load() != 2 {
+		t.Errorf("expected 2 attempts (1 transient retry), got %d", attempts.Load())
+	}
+	if !strings.Contains(gotQuery, "addComment(") {
+		t.Errorf("expected addComment mutation, got %q", gotQuery)
+	}
+	if gotInput["subjectId"] != "pr-id-42" || gotInput["body"] != body {
+		t.Errorf("unexpected mutation input: %+v", gotInput)
 	}
 }

@@ -644,3 +644,66 @@ esac
 		t.Fatalf("CLI invocations mismatch:\ngot:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(wantLines, "\n"))
 	}
 }
+
+func TestComputeContributorPRSlots(t *testing.T) {
+	base := signalBase
+	prs := map[string]PullRequestDetail{
+		// Alice: 6 open PRs across two repos, including a draft and a conflicting PR.
+		"https://github.com/kubescape/repo-a/pull/1": {URL: "https://github.com/kubescape/repo-a/pull/1", Author: "alice", CreatedAt: base},
+		"https://github.com/kubescape/repo-b/pull/2": {URL: "https://github.com/kubescape/repo-b/pull/2", Author: "alice", CreatedAt: base.Add(time.Hour), IsDraft: true},
+		"https://github.com/kubescape/repo-a/pull/3": {URL: "https://github.com/kubescape/repo-a/pull/3", Author: "alice", CreatedAt: base.Add(2 * time.Hour), Mergeable: mergeableConflicting},
+		// Tie on CreatedAt broken by URL ascending.
+		"https://github.com/kubescape/repo-b/pull/5": {URL: "https://github.com/kubescape/repo-b/pull/5", Author: "alice", CreatedAt: base.Add(3 * time.Hour)},
+		"https://github.com/kubescape/repo-a/pull/4": {URL: "https://github.com/kubescape/repo-a/pull/4", Author: "alice", CreatedAt: base.Add(3 * time.Hour)},
+		"https://github.com/kubescape/repo-b/pull/6": {URL: "https://github.com/kubescape/repo-b/pull/6", Author: "alice", CreatedAt: base.Add(4 * time.Hour)},
+		// Excluded authors.
+		"https://github.com/kubescape/repo-a/pull/10": {URL: "https://github.com/kubescape/repo-a/pull/10", Author: "matthyx", CreatedAt: base},
+		"https://github.com/kubescape/repo-a/pull/11": {URL: "https://github.com/kubescape/repo-a/pull/11", Author: "service-acct", AuthorIsBot: true, CreatedAt: base},
+		"https://github.com/kubescape/repo-a/pull/12": {URL: "https://github.com/kubescape/repo-a/pull/12", Author: "dependabot[bot]", CreatedAt: base},
+		"https://github.com/kubescape/repo-a/pull/13": {URL: "https://github.com/kubescape/repo-a/pull/13", Author: "", CreatedAt: base},
+	}
+
+	slots := computeContributorPRSlots(prs, myTeam)
+	if len(slots) != 6 {
+		t.Fatalf("len(slots) = %d, want 6: %+v", len(slots), slots)
+	}
+
+	wantOrder := []string{
+		"https://github.com/kubescape/repo-a/pull/1",
+		"https://github.com/kubescape/repo-b/pull/2",
+		"https://github.com/kubescape/repo-a/pull/3",
+		"https://github.com/kubescape/repo-a/pull/4",
+		"https://github.com/kubescape/repo-b/pull/5",
+		"https://github.com/kubescape/repo-b/pull/6",
+	}
+	for wantRank, u := range wantOrder {
+		got, ok := slots[u]
+		if !ok || got.Rank != wantRank || got.Total != 6 {
+			t.Errorf("slots[%s] = (%+v, %v), want Rank=%d Total=6", u, got, ok, wantRank)
+		}
+	}
+	for _, excluded := range []string{
+		"https://github.com/kubescape/repo-a/pull/10",
+		"https://github.com/kubescape/repo-a/pull/11",
+		"https://github.com/kubescape/repo-a/pull/12",
+		"https://github.com/kubescape/repo-a/pull/13",
+	} {
+		if _, ok := slots[excluded]; ok {
+			t.Errorf("expected %s to be excluded from contributor slots", excluded)
+		}
+	}
+}
+
+func TestFormatPRLimitComment(t *testing.T) {
+	body := formatPRLimitComment(7, 5)
+	for _, want := range []string{
+		prLimitCommentMarker,
+		"**7 open pull requests**",
+		"**5 open PRs**",
+		"#kubescape-dev",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("formatPRLimitComment() missing %q:\n%s", want, body)
+		}
+	}
+}

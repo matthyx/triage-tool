@@ -48,6 +48,7 @@ type GHClient interface {
 	AddLabelToPR(ctx context.Context, prID, labelID string) error
 	RemoveLabelFromPR(ctx context.Context, prID, labelID string) error
 	EnsureRepoLabel(ctx context.Context, repo, name, color, description string) (string, error)
+	AddCommentToPR(ctx context.Context, prID, body string) error
 }
 
 // FieldOption identifies one option of a single-select project field.
@@ -678,6 +679,7 @@ func (c *RealGHClient) getOpenPulls(ctx context.Context, owner, name, repo strin
 						URL            string
 						Title          string
 						IsDraft        bool
+						CreatedAt      time.Time
 						UpdatedAt      time.Time
 						ReviewDecision string
 						Mergeable      string
@@ -703,6 +705,7 @@ func (c *RealGHClient) getOpenPulls(ctx context.Context, owner, name, repo strin
 							Nodes []struct {
 								CreatedAt time.Time
 								Author    actor
+								Body      string
 							}
 						} `graphql:"comments(last: $commentLimit)"`
 						Reviews struct {
@@ -760,7 +763,11 @@ func (c *RealGHClient) getOpenPulls(ctx context.Context, owner, name, repo strin
 				event CommentEvent
 			}
 			timed := make([]timedEvent, 0, len(pr.Comments.Nodes)+len(pr.Reviews.Nodes))
+			hasPRLimitComment := false
 			for _, c := range pr.Comments.Nodes {
+				if strings.Contains(c.Body, prLimitCommentMarker) {
+					hasPRLimitComment = true
+				}
 				timed = append(timed, timedEvent{c.CreatedAt, CommentEvent{Login: c.Author.Login, IsBot: !c.Author.isHuman(), At: c.CreatedAt}})
 			}
 			for _, r := range pr.Reviews.Nodes {
@@ -802,6 +809,8 @@ func (c *RealGHClient) getOpenPulls(ctx context.Context, owner, name, repo strin
 				Title:                pr.Title,
 				Repository:           repo,
 				Author:               pr.Author.Login,
+				AuthorIsBot:          !pr.Author.isHuman(),
+				CreatedAt:            pr.CreatedAt,
 				IsDraft:              pr.IsDraft,
 				UpdatedAt:            pr.UpdatedAt,
 				ReviewDecision:       pr.ReviewDecision,
@@ -811,6 +820,7 @@ func (c *RealGHClient) getOpenPulls(ctx context.Context, owner, name, repo strin
 				HeadRefOid:           pr.HeadRefOid,
 				LastCommitAt:         lastCommitAt,
 				LastAuthorBodyEditAt: lastAuthorBodyEditAt,
+				HasPRLimitComment:    hasPRLimitComment,
 				Labels:               labels,
 			})
 		}
@@ -993,4 +1003,24 @@ func (c *RealGHClient) EnsureRepoLabel(ctx context.Context, repo, name, color, d
 	}
 
 	return mutation.CreateLabel.Label.ID, nil
+}
+
+func (c *RealGHClient) AddCommentToPR(ctx context.Context, prID, body string) error {
+	var mutation struct {
+		AddComment struct {
+			ClientMutationID string
+		} `graphql:"addComment(input: $input)"`
+	}
+
+	type AddCommentInput struct {
+		SubjectID githubv4.ID     `json:"subjectId" graphql:"subjectId"`
+		Body      githubv4.String `json:"body" graphql:"body"`
+	}
+
+	input := AddCommentInput{
+		SubjectID: githubv4.ID(prID),
+		Body:      githubv4.String(body),
+	}
+
+	return withRetry(func() error { return c.v4Client.Mutate(ctx, &mutation, input, nil) })
 }

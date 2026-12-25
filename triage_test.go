@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1092,6 +1093,341 @@ func TestTriggerReReviews(t *testing.T) {
 		}
 		if !slices.Equal(commented, []string{"iss-1"}) {
 			t.Errorf("re-review commented issues = %v, want [iss-1]", commented)
+		}
+	})
+}
+
+func TestUntrackedDraftAndConflictingPRsDeferred(t *testing.T) {
+	ctx := t.Context()
+	var mu sync.Mutex
+	var addedPRs []string
+	var createdMultica []string
+	var commentedPRs []string
+	var labeledPRs []string
+
+	readyURL := "https://github.com/kubescape/repo1/pull/1"
+	draftURL := "https://github.com/kubescape/repo1/pull/2"
+	conflictURL := "https://github.com/kubescape/repo1/pull/3"
+
+	mockClient := &MockGHClient{
+		GetRepositoriesFunc: func(ctx context.Context, owner string, limit int) ([]string, error) {
+			return []string{"kubescape/repo1"}, nil
+		},
+		GetIssuesAndPullsFunc: func(ctx context.Context, repo string, limit int) ([]string, []PullRequestDetail, error) {
+			return nil, []PullRequestDetail{
+				{ID: "id-1", URL: readyURL, Author: "alice", CreatedAt: signalBase},
+				{ID: "id-2", URL: draftURL, Author: "alice", CreatedAt: signalBase.Add(time.Hour), IsDraft: true},
+				{ID: "id-3", URL: conflictURL, Author: "alice", CreatedAt: signalBase.Add(2 * time.Hour), Mergeable: mergeableConflicting},
+			}, nil
+		},
+		GetProjectItemsWithStateFunc: func(ctx context.Context, owner, board string, limit int) ([]ProjectItem, error) {
+			return nil, nil
+		},
+		GetProjectIDFunc: func(ctx context.Context, owner, board string) (string, error) {
+			return "project-" + board, nil
+		},
+		GetContentIDFunc: func(ctx context.Context, url string) (string, error) {
+			return url, nil
+		},
+		AddProjectItemWithIDsFunc: func(ctx context.Context, projectID, contentID string) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			addedPRs = append(addedPRs, contentID)
+			return "item-" + contentID, nil
+		},
+		GetToArchiveFieldOptionFunc: func(ctx context.Context, owner, board string) (string, string, error) {
+			return "field-123", "option-archive", nil
+		},
+		GetSingleSelectOptionsFunc: func(ctx context.Context, owner, board string) (map[string]FieldOption, error) {
+			return statusOptions(), nil
+		},
+		AddLabelToPRFunc: func(ctx context.Context, prID, labelID string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			labeledPRs = append(labeledPRs, prID)
+			return nil
+		},
+		AddCommentToPRFunc: func(ctx context.Context, prID, body string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			commentedPRs = append(commentedPRs, prID)
+			return nil
+		},
+	}
+
+	mockMultica := &MockMulticaClient{
+		CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			createdMultica = append(createdMultica, fullURL)
+			return nil
+		},
+	}
+
+	out := captureOutput(t, func() { Run(ctx, mockClient, mockMultica) })
+
+	if !slices.Equal(addedPRs, []string{readyURL}) {
+		t.Errorf("added PRs = %v, want [%s]", addedPRs, readyURL)
+	}
+	if !slices.Equal(createdMultica, []string{readyURL}) {
+		t.Errorf("created multica tickets = %v, want [%s]", createdMultica, readyURL)
+	}
+	if len(commentedPRs) != 0 {
+		t.Errorf("expected no PR-limit comments, got %v", commentedPRs)
+	}
+	if !slices.Equal(labeledPRs, []string{"id-3"}) {
+		t.Errorf("conflicting PR should still receive needs-rebase label, got %v", labeledPRs)
+	}
+	if !strings.Contains(out, "deferred untracked pulls (draft/conflicting): 2") {
+		t.Errorf("expected deferred untracked pulls log, got:\n%s", out)
+	}
+}
+
+func TestSyncMulticaTickets(t *testing.T) {
+	base := signalBase
+	makePR := func(repo string, num int, author string, offset time.Duration) PullRequestDetail {
+		u := fmt.Sprintf("https://github.com/kubescape/%s/pull/%d", repo, num)
+		return PullRequestDetail{
+			ID:        fmt.Sprintf("id-%s-%d", repo, num),
+			URL:       u,
+			Author:    author,
+			CreatedAt: base.Add(offset),
+		}
+	}
+
+	t.Run("caps contributor at oldest 5 across repos and comments on excess", func(t *testing.T) {
+		t.Setenv(multicaDryRunEnv, "")
+		allPRs := map[string]PullRequestDetail{}
+		var newItems []ProjectItem
+		for i := range 7 {
+			repo := "repo-a"
+			if i%2 == 1 {
+				repo = "repo-b"
+			}
+			pr := makePR(repo, i+1, "alice", time.Duration(i)*time.Hour)
+			allPRs[pr.URL] = pr
+			newItems = append(newItems, ProjectItem{ID: fmt.Sprintf("item-%d", i+1), URL: pr.URL})
+		}
+
+		// Bots with >5 open PRs must not be capped.
+		for i := range 6 {
+			pr := makePR("repo-bot", i+1, "dependabot[bot]", time.Duration(i)*time.Hour)
+			allPRs[pr.URL] = pr
+			newItems = append(newItems, ProjectItem{ID: fmt.Sprintf("bot-%d", i+1), URL: pr.URL})
+		}
+
+		var mu sync.Mutex
+		var created []string
+		comments := map[string]string{}
+
+		gh := &MockGHClient{
+			AddCommentToPRFunc: func(ctx context.Context, prID, body string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				comments[prID] = body
+				return nil
+			},
+		}
+		mc := &MockMulticaClient{
+			CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				created = append(created, fullURL)
+				return nil
+			},
+		}
+
+		out := captureOutput(t, func() {
+			gotCreated := syncMulticaTickets(t.Context(), gh, mc, allPRs, newItems, newItems)
+			slices.Sort(gotCreated)
+			slices.Sort(created)
+			if !slices.Equal(gotCreated, created) {
+				t.Errorf("returned createdURLs = %v, want %v", gotCreated, created)
+			}
+		})
+
+		// Alice PRs 1..5 created, 6..7 commented. All 6 bot PRs created.
+		for i := range 5 {
+			repo := "repo-a"
+			if i%2 == 1 {
+				repo = "repo-b"
+			}
+			want := fmt.Sprintf("https://github.com/kubescape/%s/pull/%d", repo, i+1)
+			if !slices.Contains(created, want) {
+				t.Errorf("expected ticket created for %s, got %v", want, created)
+			}
+		}
+		for _, held := range []string{"id-repo-b-6", "id-repo-a-7"} {
+			body, ok := comments[held]
+			if !ok {
+				t.Errorf("expected pr-limit comment on %s, got %v", held, comments)
+				continue
+			}
+			if !strings.Contains(body, prLimitCommentMarker) || !strings.Contains(body, "**7 open pull requests**") {
+				t.Errorf("unexpected comment body on %s:\n%s", held, body)
+			}
+		}
+		if len(comments) != 2 {
+			t.Errorf("expected exactly 2 pr-limit comments, got %d: %v", len(comments), comments)
+		}
+		if len(created) != 11 {
+			t.Errorf("expected 11 created tickets (5 alice + 6 bot), got %d: %v", len(created), created)
+		}
+		if !strings.Contains(out, "multica: 11 created, 0 promoted, 2 held-limit (2 commented, 0 already-commented), 0 already-ticketed, 0 errors") {
+			t.Errorf("unexpected summary:\n%s", out)
+		}
+	})
+
+	t.Run("does not duplicate comments while still over cap", func(t *testing.T) {
+		t.Setenv(multicaDryRunEnv, "")
+		allPRs := map[string]PullRequestDetail{}
+		var prItems []ProjectItem
+		for i := range 6 {
+			pr := makePR("repo1", i+1, "alice", time.Duration(i)*time.Hour)
+			if i == 5 {
+				pr.HasPRLimitComment = true
+			}
+			allPRs[pr.URL] = pr
+			prItems = append(prItems, ProjectItem{ID: fmt.Sprintf("item-%d", i+1), URL: pr.URL})
+		}
+
+		var commentCalls, searchCalls, createCalls atomic.Int64
+		gh := &MockGHClient{
+			AddCommentToPRFunc: func(ctx context.Context, prID, body string) error {
+				commentCalls.Add(1)
+				return nil
+			},
+		}
+		mc := &MockMulticaClient{
+			SearchIssuesFunc: func(ctx context.Context, query string) ([]multicaIssue, error) {
+				searchCalls.Add(1)
+				return nil, nil
+			},
+			CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+				createCalls.Add(1)
+				return nil
+			},
+		}
+
+		out := captureOutput(t, func() {
+			syncMulticaTickets(t.Context(), gh, mc, allPRs, prItems, nil)
+		})
+		if commentCalls.Load() != 0 || searchCalls.Load() != 0 || createCalls.Load() != 0 {
+			t.Errorf("expected zero calls, got comment=%d search=%d create=%d", commentCalls.Load(), searchCalls.Load(), createCalls.Load())
+		}
+		if !strings.Contains(out, "1 held-limit (0 commented, 1 already-commented)") {
+			t.Errorf("unexpected summary:\n%s", out)
+		}
+	})
+
+	t.Run("promotes held PRs when back in top 5 and ignores untracked/unmarked/reviewed PRs", func(t *testing.T) {
+		t.Setenv(multicaDryRunEnv, "")
+		promotePR := makePR("repo1", 1, "alice", 0)
+		promotePR.HasPRLimitComment = true
+
+		alreadyTicketedPR := makePR("repo1", 2, "alice", time.Hour)
+		alreadyTicketedPR.HasPRLimitComment = true
+
+		reviewedPR := makePR("repo1", 3, "alice", 2*time.Hour)
+		reviewedPR.HasPRLimitComment = true
+		reviewedPR.Conversation = []CommentEvent{{Login: "matthyx", At: base, State: reviewApproved, CommitOID: "abc"}}
+
+		// Pre-existing tracked PR without pr-limit marker must be untouched.
+		oldTrackedPR := makePR("repo1", 4, "alice", 3*time.Hour)
+
+		allPRs := map[string]PullRequestDetail{
+			promotePR.URL:         promotePR,
+			alreadyTicketedPR.URL: alreadyTicketedPR,
+			reviewedPR.URL:        reviewedPR,
+			oldTrackedPR.URL:      oldTrackedPR,
+		}
+		prItems := []ProjectItem{
+			{ID: "i1", URL: promotePR.URL},
+			{ID: "i2", URL: alreadyTicketedPR.URL},
+			{ID: "i3", URL: reviewedPR.URL},
+			{ID: "i4", URL: oldTrackedPR.URL},
+		}
+
+		var mu sync.Mutex
+		var created []string
+		var searched []string
+		mc := &MockMulticaClient{
+			SearchIssuesFunc: func(ctx context.Context, query string) ([]multicaIssue, error) {
+				mu.Lock()
+				searched = append(searched, query)
+				mu.Unlock()
+				if query == "repo1 2" {
+					return []multicaIssue{{ID: "iss-2", Title: "repo1 2", Status: "in_review"}}, nil
+				}
+				return nil, nil
+			},
+			CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				created = append(created, fullURL)
+				return nil
+			},
+		}
+
+		var gotCreated []string
+		out := captureOutput(t, func() {
+			gotCreated = syncMulticaTickets(t.Context(), &MockGHClient{}, mc, allPRs, prItems, nil)
+		})
+
+		if !slices.Equal(created, []string{promotePR.URL}) || !slices.Equal(gotCreated, []string{promotePR.URL}) {
+			t.Errorf("created=%v gotCreated=%v, want [%s]", created, gotCreated, promotePR.URL)
+		}
+		slices.Sort(searched)
+		if !slices.Equal(searched, []string{"repo1 1", "repo1 2"}) {
+			t.Errorf("searched = %v, want [repo1 1 repo1 2]", searched)
+		}
+		if !strings.Contains(out, "multica: 0 created, 1 promoted, 0 held-limit (0 commented, 0 already-commented), 1 already-ticketed, 0 errors") {
+			t.Errorf("unexpected summary:\n%s", out)
+		}
+	})
+
+	t.Run("dry run logs without creating tickets or posting comments", func(t *testing.T) {
+		t.Setenv(multicaDryRunEnv, "1")
+		allPRs := map[string]PullRequestDetail{}
+		var prItems []ProjectItem
+		var newItems []ProjectItem
+		for i := range 6 {
+			pr := makePR("repo1", i+1, "alice", time.Duration(i)*time.Hour)
+			allPRs[pr.URL] = pr
+			item := ProjectItem{ID: fmt.Sprintf("i-%d", i+1), URL: pr.URL}
+			prItems = append(prItems, item)
+			newItems = append(newItems, item)
+		}
+		promotePR := makePR("repo1", 10, "bob", 0)
+		promotePR.HasPRLimitComment = true
+		allPRs[promotePR.URL] = promotePR
+		prItems = append(prItems, ProjectItem{ID: "i-10", URL: promotePR.URL})
+
+		var writes atomic.Int64
+		gh := &MockGHClient{
+			AddCommentToPRFunc: func(ctx context.Context, prID, body string) error {
+				writes.Add(1)
+				return nil
+			},
+		}
+		mc := &MockMulticaClient{
+			CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+				writes.Add(1)
+				return nil
+			},
+		}
+
+		out := captureOutput(t, func() {
+			got := syncMulticaTickets(t.Context(), gh, mc, allPRs, prItems, newItems)
+			if len(got) != 0 {
+				t.Errorf("dry run must return no created URLs, got %v", got)
+			}
+		})
+		if writes.Load() != 0 {
+			t.Errorf("expected 0 writes in dry run, got %d", writes.Load())
+		}
+		if !strings.Contains(out, "multica: 5 would-create, 1 would-promote, 1 held-limit (1 would-comment, 0 already-commented), 0 already-ticketed, 0 errors") {
+			t.Errorf("unexpected dry-run summary:\n%s", out)
 		}
 	})
 }
