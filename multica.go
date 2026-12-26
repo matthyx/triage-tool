@@ -255,8 +255,8 @@ Thanks for contributing to Kubescape!
 
 You currently have **%d open pull requests** across the `+"`kubescape`"+` organization. To help maintainers review contributions carefully, automated review is queued once a contributor has more than **%d open PRs** at a time (oldest PRs are reviewed first).
 
-This PR will be picked up for review automatically once earlier PRs are merged or closed. In the meantime, please wait for review on your existing PRs before opening more—and if you aren't sure whether something is worth fixing, feel free to ask first in an issue or on the `+"`#kubescape-dev`"+` Slack channel.`,
-		prLimitCommentMarker, openCount, limit)
+This PR will be picked up for review automatically once your open PRs across `+"`kubescape`"+` drop to **%d or fewer**. In the meantime, please wait for review on your existing PRs before opening more—and if you aren't sure whether something is worth fixing, feel free to ask first in an issue or on the `+"`#kubescape-dev`"+` Slack channel.`,
+		prLimitCommentMarker, openCount, limit, limit)
 }
 
 // needsReReview reports whether pr has new commits or post-review author

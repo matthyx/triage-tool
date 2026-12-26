@@ -700,6 +700,7 @@ func TestFormatPRLimitComment(t *testing.T) {
 		prLimitCommentMarker,
 		"**7 open pull requests**",
 		"**5 open PRs**",
+		"**5 or fewer**",
 		"#kubescape-dev",
 	} {
 		if !strings.Contains(body, want) {

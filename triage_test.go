@@ -957,7 +957,7 @@ func TestTriggerReReviews(t *testing.T) {
 		)
 
 		out := captureOutput(t, func() {
-			triggerReReviews(t.Context(), mc, allPRs, prItems, newlyAdded)
+			triggerReReviews(t.Context(), mc, nil, 0, nil, allPRs, prItems, newlyAdded)
 		})
 
 		wantAdded := map[string]string{
@@ -1016,7 +1016,7 @@ func TestTriggerReReviews(t *testing.T) {
 		)
 
 		out := captureOutput(t, func() {
-			triggerReReviews(t.Context(), mc, allPRs, prItems, newlyAdded)
+			triggerReReviews(t.Context(), mc, nil, 0, nil, allPRs, prItems, newlyAdded)
 		})
 
 		if writes != 0 {
@@ -1238,7 +1238,8 @@ func TestSyncMulticaTickets(t *testing.T) {
 		}
 
 		out := captureOutput(t, func() {
-			gotCreated := syncMulticaTickets(t.Context(), gh, mc, allPRs, newItems, newItems)
+			res := syncMulticaTickets(t.Context(), gh, mc, nil, 0, nil, allPRs, newItems, newItems)
+			gotCreated := res.CreatedURLs
 			slices.Sort(gotCreated)
 			slices.Sort(created)
 			if !slices.Equal(gotCreated, created) {
@@ -1310,7 +1311,7 @@ func TestSyncMulticaTickets(t *testing.T) {
 		}
 
 		out := captureOutput(t, func() {
-			syncMulticaTickets(t.Context(), gh, mc, allPRs, prItems, nil)
+			syncMulticaTickets(t.Context(), gh, mc, nil, 0, nil, allPRs, prItems, nil)
 		})
 		if commentCalls.Load() != 0 || searchCalls.Load() != 0 || createCalls.Load() != 0 {
 			t.Errorf("expected zero calls, got comment=%d search=%d create=%d", commentCalls.Load(), searchCalls.Load(), createCalls.Load())
@@ -1371,7 +1372,8 @@ func TestSyncMulticaTickets(t *testing.T) {
 
 		var gotCreated []string
 		out := captureOutput(t, func() {
-			gotCreated = syncMulticaTickets(t.Context(), &MockGHClient{}, mc, allPRs, prItems, nil)
+			res := syncMulticaTickets(t.Context(), &MockGHClient{}, mc, nil, 0, nil, allPRs, prItems, nil)
+			gotCreated = res.CreatedURLs
 		})
 
 		if !slices.Equal(created, []string{promotePR.URL}) || !slices.Equal(gotCreated, []string{promotePR.URL}) {
@@ -1418,9 +1420,9 @@ func TestSyncMulticaTickets(t *testing.T) {
 		}
 
 		out := captureOutput(t, func() {
-			got := syncMulticaTickets(t.Context(), gh, mc, allPRs, prItems, newItems)
-			if len(got) != 0 {
-				t.Errorf("dry run must return no created URLs, got %v", got)
+			res := syncMulticaTickets(t.Context(), gh, mc, nil, 0, nil, allPRs, prItems, newItems)
+			if len(res.CreatedURLs) != 0 {
+				t.Errorf("dry run must return no created URLs, got %v", res.CreatedURLs)
 			}
 		})
 		if writes.Load() != 0 {
@@ -1430,4 +1432,243 @@ func TestSyncMulticaTickets(t *testing.T) {
 			t.Errorf("unexpected dry-run summary:\n%s", out)
 		}
 	})
+
+	t.Run("held PR at rank < 5 does not promote while author total > 5 (KUB-6285)", func(t *testing.T) {
+		t.Setenv(multicaDryRunEnv, "")
+		allPRs := map[string]PullRequestDetail{}
+		var prItems []ProjectItem
+		for i := range 7 {
+			pr := makePR("repo1", i+1, "flooder", time.Duration(i)*time.Hour)
+			if i == 4 {
+				// Rank 4 (< 5) with prior limit comment, mirroring helm-charts#1129.
+				pr.HasPRLimitComment = true
+			}
+			allPRs[pr.URL] = pr
+			prItems = append(prItems, ProjectItem{ID: fmt.Sprintf("i-%d", i+1), URL: pr.URL})
+		}
+
+		var searchCalls, createCalls atomic.Int64
+		mc := &MockMulticaClient{
+			SearchIssuesFunc: func(ctx context.Context, query string) ([]multicaIssue, error) {
+				searchCalls.Add(1)
+				return nil, nil
+			},
+			CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+				createCalls.Add(1)
+				return nil
+			},
+		}
+
+		out := captureOutput(t, func() {
+			res := syncMulticaTickets(t.Context(), &MockGHClient{}, mc, nil, 0, nil, allPRs, prItems, nil)
+			if res.Promoted != 0 || res.Held != 1 {
+				t.Errorf("expected Promoted=0 Held=1, got %+v", res)
+			}
+		})
+		if searchCalls.Load() != 0 || createCalls.Load() != 0 {
+			t.Errorf("held PR must not promote while total=7, got search=%d create=%d", searchCalls.Load(), createCalls.Load())
+		}
+		if !strings.Contains(out, "1 held-limit (0 commented, 1 already-commented)") {
+			t.Errorf("unexpected summary:\n%s", out)
+		}
+
+		// Once total drops to 5, the held PR promotes.
+		delete(allPRs, makePR("repo1", 6, "flooder", 5*time.Hour).URL)
+		delete(allPRs, makePR("repo1", 7, "flooder", 6*time.Hour).URL)
+		captureOutput(t, func() {
+			res := syncMulticaTickets(t.Context(), &MockGHClient{}, mc, nil, 0, nil, allPRs, prItems, nil)
+			if res.Promoted != 1 || res.Held != 0 {
+				t.Errorf("expected Promoted=1 Held=0 once total=5, got %+v", res)
+			}
+		})
+	})
+
+	t.Run("durable stored PRLimitCommentedAt prevents duplicate comment past GitHub window", func(t *testing.T) {
+		t.Setenv(multicaDryRunEnv, "")
+		allPRs := map[string]PullRequestDetail{}
+		var prItems []ProjectItem
+		storedStates := map[string]StoredPRState{}
+		for i := range 6 {
+			pr := makePR("repo1", i+1, "alice", time.Duration(i)*time.Hour)
+			// HasPRLimitComment is false (marker scrolled past GitHub's 30-comment limit).
+			allPRs[pr.URL] = pr
+			prItems = append(prItems, ProjectItem{ID: fmt.Sprintf("i-%d", i+1), URL: pr.URL})
+			if i == 5 {
+				storedStates[pr.URL] = StoredPRState{PRURL: pr.URL, PRLimitCommentedAt: base}
+			}
+		}
+
+		var commentCalls atomic.Int64
+		gh := &MockGHClient{
+			AddCommentToPRFunc: func(ctx context.Context, prID, body string) error {
+				commentCalls.Add(1)
+				return nil
+			},
+		}
+		res := syncMulticaTickets(t.Context(), gh, &MockMulticaClient{}, nil, 0, storedStates, allPRs, prItems, nil)
+		if commentCalls.Load() != 0 || res.Held != 1 {
+			t.Errorf("expected 0 comments and Held=1 from durable store, got comments=%d res=%+v", commentCalls.Load(), res)
+		}
+	})
+}
+
+func TestRunWithStore_EndToEndAndCaching(t *testing.T) {
+	t.Setenv(multicaDryRunEnv, "")
+	t.Setenv(multicaReReviewDryRunEnv, "")
+
+	store, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenStore() error = %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	base := signalBase
+	oldSHA := "aaaaaaa111111111111111111111111111111111"
+	newSHA1 := "bbbbbbb111111111111111111111111111111111"
+	newSHA2 := "ccccccc222222222222222222222222222222222"
+
+	makeAlicePR := func(n int) PullRequestDetail {
+		u := fmt.Sprintf("https://github.com/kubescape/repo1/pull/%d", n)
+		return PullRequestDetail{ID: fmt.Sprintf("id-%d", n), URL: u, Repository: "kubescape/repo1", Author: "alice", CreatedAt: base.Add(time.Duration(n) * time.Hour)}
+	}
+	reRevURL := "https://github.com/kubescape/repo1/pull/100"
+
+	var currentPRs []PullRequestDetail
+	var boardItems []ProjectItem
+	var searchCalls, getCalls, addCommentCalls, createCalls, ghCommentCalls atomic.Int64
+	var mu sync.Mutex
+	knownTickets := map[string]multicaIssue{
+		"repo1 100": {ID: "iss-100", Identifier: "KUB-100", Title: "repo1 100", Status: "in_review", Metadata: map[string]any{}},
+	}
+
+	gh := &MockGHClient{
+		GetRepositoriesFunc: func(ctx context.Context, owner string, limit int) ([]string, error) {
+			return []string{"kubescape/repo1"}, nil
+		},
+		GetIssuesAndPullsFunc: func(ctx context.Context, repo string, limit int) ([]string, []PullRequestDetail, error) {
+			return nil, currentPRs, nil
+		},
+		GetProjectItemsWithStateFunc: func(ctx context.Context, owner, board string, limit int) ([]ProjectItem, error) {
+			if board == prTrackingBoard {
+				return boardItems, nil
+			}
+			return nil, nil
+		},
+		GetProjectIDFunc: func(ctx context.Context, owner, board string) (string, error) {
+			return "project-" + board, nil
+		},
+		GetContentIDFunc: func(ctx context.Context, url string) (string, error) {
+			return url, nil
+		},
+		AddProjectItemWithIDsFunc: func(ctx context.Context, projectID, contentID string) (string, error) {
+			return "item-" + contentID, nil
+		},
+		GetToArchiveFieldOptionFunc: func(ctx context.Context, owner, board string) (string, string, error) {
+			return "field-123", "option-archive", nil
+		},
+		GetSingleSelectOptionsFunc: func(ctx context.Context, owner, board string) (map[string]FieldOption, error) {
+			return statusOptions(), nil
+		},
+		UpdateProjectItemFieldFunc: func(ctx context.Context, projectID, itemID, fieldID, optionID string) error {
+			return nil
+		},
+		AddCommentToPRFunc: func(ctx context.Context, prID, body string) error {
+			ghCommentCalls.Add(1)
+			return nil
+		},
+	}
+
+	mc := &MockMulticaClient{
+		SearchIssuesFunc: func(ctx context.Context, query string) ([]multicaIssue, error) {
+			searchCalls.Add(1)
+			mu.Lock()
+			defer mu.Unlock()
+			if iss, ok := knownTickets[query]; ok {
+				return []multicaIssue{iss}, nil
+			}
+			return nil, nil
+		},
+		GetIssueFunc: func(ctx context.Context, issueID string) (multicaIssue, error) {
+			getCalls.Add(1)
+			mu.Lock()
+			defer mu.Unlock()
+			for _, iss := range knownTickets {
+				if iss.ID == issueID {
+					return iss, nil
+				}
+			}
+			return multicaIssue{}, nil
+		},
+		AddCommentFunc: func(ctx context.Context, issueID, content, key string) error {
+			addCommentCalls.Add(1)
+			return nil
+		},
+		CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+			createCalls.Add(1)
+			return nil
+		},
+	}
+
+	// Run 1: 6 untracked PRs from alice (5 ticketed, 1 held & commented) + re-review PR 100.
+	for i := 1; i <= 6; i++ {
+		currentPRs = append(currentPRs, makeAlicePR(i))
+	}
+	currentPRs = append(currentPRs, PullRequestDetail{
+		ID: "id-100", URL: reRevURL, Repository: "kubescape/repo1", Author: "bob", CreatedAt: base,
+		HeadRefOid:   newSHA1,
+		Conversation: []CommentEvent{{Login: "matthyx", At: base, State: reviewChangesRequested, CommitOID: oldSHA}},
+	})
+	boardItems = []ProjectItem{{ID: "item-100", URL: reRevURL}}
+
+	captureOutput(t, func() { RunWithStore(t.Context(), gh, mc, store) })
+	if createCalls.Load() != 5 || ghCommentCalls.Load() != 1 || addCommentCalls.Load() != 1 {
+		t.Fatalf("run 1 counts: create=%d ghComment=%d rereview=%d, want 5/1/1", createCalls.Load(), ghCommentCalls.Load(), addCommentCalls.Load())
+	}
+
+	// Run 2: all 6 alice PRs now tracked; nothing changed -> 0 multica calls and 0 duplicate comments.
+	for i := 1; i <= 6; i++ {
+		boardItems = append(boardItems, ProjectItem{ID: fmt.Sprintf("item-%d", i), URL: makeAlicePR(i).URL})
+	}
+	searchCalls.Store(0)
+	getCalls.Store(0)
+	addCommentCalls.Store(0)
+	createCalls.Store(0)
+	ghCommentCalls.Store(0)
+
+	captureOutput(t, func() { RunWithStore(t.Context(), gh, mc, store) })
+	if searchCalls.Load() != 0 || getCalls.Load() != 0 || addCommentCalls.Load() != 0 || createCalls.Load() != 0 || ghCommentCalls.Load() != 0 {
+		t.Fatalf("run 2 expected zero calls from cache, got search=%d get=%d rereview=%d create=%d ghComment=%d",
+			searchCalls.Load(), getCalls.Load(), addCommentCalls.Load(), createCalls.Load(), ghCommentCalls.Load())
+	}
+
+	// Run 3: alice closes PR 1 (total drops to 5 -> PR 6 promotes) + PR 100 gets new commit (skips SearchIssues!).
+	currentPRs = []PullRequestDetail{
+		makeAlicePR(2), makeAlicePR(3), makeAlicePR(4), makeAlicePR(5), makeAlicePR(6),
+		{
+			ID: "id-100", URL: reRevURL, Repository: "kubescape/repo1", Author: "bob", CreatedAt: base,
+			HeadRefOid:   newSHA2,
+			Conversation: []CommentEvent{{Login: "matthyx", At: base, State: reviewChangesRequested, CommitOID: oldSHA}},
+		},
+	}
+	searchCalls.Store(0)
+	getCalls.Store(0)
+	addCommentCalls.Store(0)
+	createCalls.Store(0)
+
+	captureOutput(t, func() { RunWithStore(t.Context(), gh, mc, store) })
+	if createCalls.Load() != 1 || addCommentCalls.Load() != 1 {
+		t.Fatalf("run 3 expected promote=1 rereview=1, got create=%d rereview=%d", createCalls.Load(), addCommentCalls.Load())
+	}
+	// Only promotion searches once (for repo1 6); re-review PR 100 skips SearchIssues and uses GetIssue(cachedID).
+	if searchCalls.Load() != 1 || getCalls.Load() != 1 {
+		t.Fatalf("run 3 expected search=1 (promotion only) and get=1 (cached re-review), got search=%d get=%d", searchCalls.Load(), getCalls.Load())
+	}
+
+	rep, err := store.QueryStats(t.Context(), time.Now().UTC().Add(-24*time.Hour))
+	if err != nil {
+		t.Fatalf("QueryStats() error = %v", err)
+	}
+	if rep.RunCount != 3 || rep.TicketsCreated != 5 || rep.TicketsPromoted != 1 || rep.LimitComments != 1 || rep.ReReviewsSent != 2 || rep.PromotedAfterLimit != 1 {
+		t.Errorf("unexpected end-to-end stats: %+v", rep)
+	}
 }

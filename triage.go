@@ -35,22 +35,71 @@ func workerPoolSize() int {
 }
 
 func Run(ctx context.Context, client GHClient, multica MulticaClient) {
+	RunWithStore(ctx, client, multica, noopStore{})
+}
+
+func RunWithStore(ctx context.Context, client GHClient, multica MulticaClient, store Store) {
+	if store == nil {
+		store = noopStore{}
+	}
 	start := time.Now()
 	defer func() {
 		fmt.Printf("Total time: %v\n", time.Since(start))
 	}()
 
+	runID, err := store.StartRun(ctx, start.UTC())
+	if err != nil {
+		fmt.Printf("warning: failed to record run start: %v\n", err)
+	}
+
 	allIssues, allPulls, allPRDetails, bugItems, prItems := fetchTriageData(ctx, client, 100)
-	issueURLs, prURLs := findUntrackedItems(allIssues, allPulls, allPRDetails, bugItems, prItems)
+	now := time.Now().UTC()
+	storedStates, err := store.SyncOpenPRs(ctx, runID, now, allPRDetails)
+	if err != nil {
+		fmt.Printf("warning: failed to sync open PRs to store: %v\n", err)
+		storedStates = nil
+	}
+
+	issueURLs, prURLs, deferredPulls := findUntrackedItems(allIssues, allPulls, allPRDetails, bugItems, prItems)
 	bugProjectID, prProjectID := getProjectIDs(ctx, client)
 	newPRItems := addUntrackedItems(ctx, client, bugProjectID, prProjectID, issueURLs, prURLs)
 	prItems = append(prItems, newPRItems...)
-	createdPRURLs := syncMulticaTickets(ctx, client, multica, allPRDetails, prItems, newPRItems)
+	multicaRes := syncMulticaTickets(ctx, client, multica, store, runID, storedStates, allPRDetails, prItems, newPRItems)
 	movedBugItems, movedPRItems := archiveClosedItems(ctx, client, bugProjectID, prProjectID, bugItems, prItems)
-	routeOpenPRs(ctx, client, prProjectID, prItems, allPRDetails)
-	syncNeedsRebaseLabels(ctx, client, allPRDetails)
-	triggerReReviews(ctx, multica, allPRDetails, prItems, slices.Concat(prURLs, createdPRURLs))
-	emptyToArchiveColumns(ctx, client, bugProjectID, prProjectID, bugItems, prItems, movedBugItems, movedPRItems, 100)
+	routedMoved := routeOpenPRs(ctx, client, prProjectID, prItems, allPRDetails)
+	labelsChanged := syncNeedsRebaseLabels(ctx, client, allPRDetails)
+	rereviewSent, rereviewErrors := triggerReReviews(ctx, multica, store, runID, storedStates, allPRDetails, prItems, slices.Concat(prURLs, multicaRes.CreatedURLs))
+	archivedPRs := emptyToArchiveColumns(ctx, client, bugProjectID, prProjectID, bugItems, prItems, movedBugItems, movedPRItems, 100)
+
+	snaps := buildContributorSnapshots(runID, time.Now().UTC(), allPRDetails, storedStates, myTeam, maxOpenPRsPerContributor)
+	if err := store.RecordContributorSnapshots(ctx, snaps); err != nil {
+		fmt.Printf("warning: failed to record contributor snapshots: %v\n", err)
+	}
+
+	if runID > 0 {
+		rec := RunRecord{
+			ID:              runID,
+			StartedAt:       start.UTC(),
+			DurationMs:      time.Since(start).Milliseconds(),
+			OpenIssues:      allIssues.Cardinality(),
+			OpenPRs:         allPulls.Cardinality(),
+			UntrackedPRs:    len(prURLs),
+			DeferredPRs:     deferredPulls,
+			MulticaCreated:  multicaRes.Created,
+			MulticaPromoted: multicaRes.Promoted,
+			MulticaHeld:     multicaRes.Held,
+			LimitCommented:  multicaRes.Commented,
+			ReReviewSent:    rereviewSent,
+			RoutedMoved:     routedMoved,
+			LabelsChanged:   labelsChanged,
+			ArchivedPRs:     archivedPRs,
+			Errors:          multicaRes.Errors + rereviewErrors,
+		}
+		if err := store.FinishRun(ctx, rec); err != nil {
+			fmt.Printf("warning: failed to finish run record: %v\n", err)
+		}
+	}
+
 	printAttentionReport(allPRDetails)
 }
 
@@ -126,7 +175,7 @@ func fetchTriageData(ctx context.Context, client GHClient, limit int) (allIssues
 	return
 }
 
-func findUntrackedItems(allIssues, allPulls mapset.Set[string], allPRDetails map[string]PullRequestDetail, bugItems, prItems []ProjectItem) (issueURLs, prURLs []string) {
+func findUntrackedItems(allIssues, allPulls mapset.Set[string], allPRDetails map[string]PullRequestDetail, bugItems, prItems []ProjectItem) (issueURLs, prURLs []string, deferredPulls int) {
 	fmt.Println("issues", allIssues.Cardinality())
 	fmt.Println("pulls", allPulls.Cardinality())
 
@@ -153,7 +202,6 @@ func findUntrackedItems(allIssues, allPulls mapset.Set[string], allPRDetails map
 		return false
 	})
 
-	var deferredPulls int
 	prURLs = make([]string, 0, untrackedPulls.Cardinality())
 	untrackedPulls.Each(func(url string) bool {
 		if pr, ok := allPRDetails[url]; ok && (pr.IsDraft || pr.Mergeable == mergeableConflicting) {
@@ -247,7 +295,63 @@ func addUntrackedItems(ctx context.Context, client GHClient, bugProjectID, prPro
 	return newPRItems
 }
 
-func syncMulticaTickets(ctx context.Context, client GHClient, multica MulticaClient, allPRDetails map[string]PullRequestDetail, prItems []ProjectItem, newPRItems []ProjectItem) []string {
+type multicaSyncResult struct {
+	CreatedURLs []string
+	Created     int
+	Promoted    int
+	Held        int
+	Commented   int
+	Errors      int
+}
+
+func buildContributorSnapshots(runID int64, at time.Time, allPRDetails map[string]PullRequestDetail, storedStates map[string]StoredPRState, team []string, limit int) []ContributorSnapshot {
+	if runID == 0 {
+		return nil
+	}
+	slots := computeContributorPRSlots(allPRDetails, team)
+	byAuthor := make(map[string]*ContributorSnapshot)
+	for url, pr := range allPRDetails {
+		if !isCappedContributor(pr, team) {
+			continue
+		}
+		snap, ok := byAuthor[pr.Author]
+		if !ok {
+			snap = &ContributorSnapshot{RunID: runID, At: at, Author: pr.Author}
+			byAuthor[pr.Author] = snap
+		}
+		snap.OpenPRs++
+		if pr.IsDraft {
+			snap.DraftPRs++
+		}
+		if pr.Mergeable == mergeableConflicting {
+			snap.ConflictingPRs++
+		}
+		stored := storedStates[url]
+		hasLimit := pr.HasPRLimitComment || !stored.PRLimitCommentedAt.IsZero()
+		if slot, capped := slots[url]; capped && (slot.Rank >= limit || (hasLimit && slot.Total > limit)) {
+			snap.HeldPRs++
+		}
+	}
+
+	snaps := make([]ContributorSnapshot, 0, len(byAuthor))
+	for _, snap := range byAuthor {
+		if snap.OpenPRs >= 2 {
+			snaps = append(snaps, *snap)
+		}
+	}
+	slices.SortFunc(snaps, func(a, b ContributorSnapshot) int {
+		if c := cmp.Compare(b.OpenPRs, a.OpenPRs); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Author, b.Author)
+	})
+	return snaps
+}
+
+func syncMulticaTickets(ctx context.Context, client GHClient, multica MulticaClient, store Store, runID int64, storedStates map[string]StoredPRState, allPRDetails map[string]PullRequestDetail, prItems []ProjectItem, newPRItems []ProjectItem) multicaSyncResult {
+	if store == nil {
+		store = noopStore{}
+	}
 	dryRun := os.Getenv(multicaDryRunEnv) != ""
 
 	newlyAdded := make(map[string]bool, len(newPRItems))
@@ -275,7 +379,9 @@ func syncMulticaTickets(ctx context.Context, client GHClient, multica MulticaCli
 	wp := workerpool.New(workerPoolSize())
 	for _, url := range slices.Sorted(maps.Keys(allPRDetails)) {
 		pr := allPRDetails[url]
-		if !newlyAdded[url] && !(tracked[url] && pr.HasPRLimitComment) {
+		stored := storedStates[url]
+		hasLimitComment := pr.HasPRLimitComment || !stored.PRLimitCommentedAt.IsZero()
+		if !newlyAdded[url] && !(tracked[url] && hasLimitComment) {
 			continue
 		}
 		if inArchive[url] || skipMulticaReview(pr, myTeam) || pr.IsDraft || pr.Mergeable == mergeableConflicting {
@@ -287,10 +393,19 @@ func syncMulticaTickets(ctx context.Context, client GHClient, multica MulticaCli
 		}
 
 		slot, capped := slots[url]
-		overCap := capped && slot.Rank >= maxOpenPRsPerContributor
+		// Option A (Hybrid): newly added PRs without a prior limit comment get slots 0..4;
+		// previously held PRs only promote once the author's org-wide total drops to <= 5.
+		var overCap bool
+		if capped {
+			if newlyAdded[url] && !hasLimitComment {
+				overCap = slot.Rank >= maxOpenPRsPerContributor
+			} else {
+				overCap = slot.Total > maxOpenPRsPerContributor
+			}
+		}
 
 		if overCap {
-			if pr.HasPRLimitComment {
+			if hasLimitComment {
 				alreadyHeld.Add(1)
 				continue
 			}
@@ -318,6 +433,21 @@ func syncMulticaTickets(ctx context.Context, client GHClient, multica MulticaCli
 					errs.Add(1)
 					return
 				}
+				now := time.Now().UTC()
+				if err := store.MarkPRLimitCommented(ctx, url, now); err != nil {
+					fmt.Printf("warning: failed to record pr-limit comment for %s: %v\n", url, err)
+				}
+				if err := store.RecordPREvent(ctx, PREvent{
+					RunID:       runID,
+					At:          now,
+					PRURL:       url,
+					Author:      pr.Author,
+					EventType:   "commented_limit",
+					AuthorRank:  slot.Rank,
+					AuthorTotal: slot.Total,
+				}); err != nil {
+					fmt.Printf("warning: failed to record pr-limit event for %s: %v\n", url, err)
+				}
 				fmt.Printf("commented pr-limit on %s (%d open PRs by %s, limit %d)\n", url, slot.Total, pr.Author, maxOpenPRsPerContributor)
 				commentedLimit.Add(1)
 			})
@@ -336,6 +466,17 @@ func syncMulticaTickets(ctx context.Context, client GHClient, multica MulticaCli
 					errs.Add(1)
 					return
 				}
+				if err := store.RecordPREvent(ctx, PREvent{
+					RunID:       runID,
+					At:          time.Now().UTC(),
+					PRURL:       url,
+					Author:      pr.Author,
+					EventType:   "ticket_created",
+					AuthorRank:  slot.Rank,
+					AuthorTotal: slot.Total,
+				}); err != nil {
+					fmt.Printf("warning: failed to record ticket_created event for %s: %v\n", url, err)
+				}
 				fmt.Printf("created multica issue for pr %s\n", url)
 				createdURLsMu.Lock()
 				createdURLs = append(createdURLs, url)
@@ -348,6 +489,10 @@ func syncMulticaTickets(ctx context.Context, client GHClient, multica MulticaCli
 		if _, hasRev := latestTeamReview(pr.Conversation, myTeam); hasRev {
 			continue
 		}
+		if stored.MulticaIssueID != "" && stored.MulticaStatus != "" && stored.MulticaStatus != "cancelled" {
+			alreadyTicketed.Add(1)
+			continue
+		}
 		wp.Submit(func() {
 			expectedTitle := fmt.Sprintf("%s %s", repoName, prNumber)
 			issues, err := multica.SearchIssues(ctx, expectedTitle)
@@ -356,7 +501,10 @@ func syncMulticaTickets(ctx context.Context, client GHClient, multica MulticaCli
 				errs.Add(1)
 				return
 			}
-			if _, found := selectMatchingMulticaIssue(issues, expectedTitle); found {
+			if iss, found := selectMatchingMulticaIssue(issues, expectedTitle); found {
+				if !dryRun {
+					_ = store.SaveMulticaTicket(ctx, url, iss.ID, iss.Identifier, iss.Status, "", time.Now().UTC())
+				}
 				alreadyTicketed.Add(1)
 				return
 			}
@@ -369,6 +517,17 @@ func syncMulticaTickets(ctx context.Context, client GHClient, multica MulticaCli
 				fmt.Printf("error promoting multica issue for pr %s: %v\n", url, err)
 				errs.Add(1)
 				return
+			}
+			if err := store.RecordPREvent(ctx, PREvent{
+				RunID:       runID,
+				At:          time.Now().UTC(),
+				PRURL:       url,
+				Author:      pr.Author,
+				EventType:   "promoted",
+				AuthorRank:  slot.Rank,
+				AuthorTotal: slot.Total,
+			}); err != nil {
+				fmt.Printf("warning: failed to record promoted event for %s: %v\n", url, err)
 			}
 			fmt.Printf("promoted multica issue for pr %s\n", url)
 			createdURLsMu.Lock()
@@ -390,7 +549,14 @@ func syncMulticaTickets(ctx context.Context, client GHClient, multica MulticaCli
 			created.Load(), promoted.Load(), held, commentedLimit.Load(), alreadyHeld.Load(), alreadyTicketed.Load(), errs.Load())
 	}
 
-	return createdURLs
+	return multicaSyncResult{
+		CreatedURLs: createdURLs,
+		Created:     int(created.Load()),
+		Promoted:    int(promoted.Load()),
+		Held:        int(held),
+		Commented:   int(commentedLimit.Load()),
+		Errors:      int(errs.Load()),
+	}
 }
 
 func archiveClosedItems(ctx context.Context, client GHClient, bugProjectID, prProjectID string, bugItems, prItems []ProjectItem) (movedBugItems, movedPRItems []ProjectItem) {
@@ -459,7 +625,7 @@ func archiveClosedItems(ctx context.Context, client GHClient, bugProjectID, prPr
 }
 
 // emptyToArchiveColumns archives every item sitting in the "To Archive" column on both boards.
-func emptyToArchiveColumns(ctx context.Context, client GHClient, bugProjectID, prProjectID string, bugItems, prItems, movedBugItems, movedPRItems []ProjectItem, limit int) {
+func emptyToArchiveColumns(ctx context.Context, client GHClient, bugProjectID, prProjectID string, bugItems, prItems, movedBugItems, movedPRItems []ProjectItem, limit int) int {
 	emptyBoard := func(board, projectID, kind string, boardItems, movedItems []ProjectItem) int64 {
 		fetched, err := client.GetToArchiveItems(ctx, "kubescape", board, limit)
 		if err != nil {
@@ -515,9 +681,10 @@ func emptyToArchiveColumns(ctx context.Context, client GHClient, bugProjectID, p
 	wg.Wait()
 
 	fmt.Printf("archived: %d issues, %d prs\n", archivedIssues, archivedPRs)
+	return int(archivedPRs)
 }
 
-func routeOpenPRs(ctx context.Context, client GHClient, prProjectID string, prItems []ProjectItem, allPRDetails map[string]PullRequestDetail) {
+func routeOpenPRs(ctx context.Context, client GHClient, prProjectID string, prItems []ProjectItem, allPRDetails map[string]PullRequestDetail) int {
 	// Route open PRs between columns based on who spoke last in the conversation.
 	// Disabled loudly rather than guessed at when the board is not shaped as expected.
 	dryRun := os.Getenv("TRIAGE_ROUTING_DRY_RUN") != ""
@@ -609,11 +776,12 @@ func routeOpenPRs(ctx context.Context, client GHClient, prProjectID string, prIt
 		routeWP.StopWait()
 		fmt.Printf("routing: %d candidates, %d moved, %d already-in-target, %d no-such-option, %d skipped-unmanaged-status, %d by-conflict, %d by-changes-requested\n",
 			candidates, moved, alreadyInTarget, noSuchOption, skippedUnmanaged, byConflict, byChangesRequested)
+		return moved
 	}
-
+	return 0
 }
 
-func syncNeedsRebaseLabels(ctx context.Context, client GHClient, allPRDetails map[string]PullRequestDetail) {
+func syncNeedsRebaseLabels(ctx context.Context, client GHClient, allPRDetails map[string]PullRequestDetail) int {
 	dryRun := os.Getenv("TRIAGE_ROUTING_DRY_RUN") != ""
 
 	urls := slices.Sorted(maps.Keys(allPRDetails))
@@ -728,9 +896,10 @@ func syncNeedsRebaseLabels(ctx context.Context, client GHClient, allPRDetails ma
 
 	if dryRun {
 		fmt.Printf("labels: %d would-add, %d would-remove\n", wouldAdd, wouldRemove)
-	} else {
-		fmt.Printf("labels: %d added, %d removed\n", added, removed)
+		return 0
 	}
+	fmt.Printf("labels: %d added, %d removed\n", added, removed)
+	return added + removed
 }
 
 type reReviewOutcome int
@@ -746,43 +915,75 @@ const (
 	reReviewOutcomeCount
 )
 
-func reReviewPR(ctx context.Context, multica MulticaClient, pr PullRequestDetail, trigger reReviewTrigger, repoName, prNumber string, dryRun bool) reReviewOutcome {
+func reReviewPR(ctx context.Context, multica MulticaClient, store Store, runID int64, stored StoredPRState, pr PullRequestDetail, trigger reReviewTrigger, repoName, prNumber string, dryRun bool) reReviewOutcome {
+	// Cache fast path #1: already handled this exact trigger key.
+	if stored.LastReReviewKey != "" && stored.LastReReviewKey == trigger.Key {
+		return reReviewAlreadyRequested
+	}
+
 	expectedTitle := fmt.Sprintf("%s %s", repoName, prNumber)
-	issues, err := multica.SearchIssues(ctx, expectedTitle)
-	if err != nil {
-		fmt.Printf("error searching multica ticket for pr %s: %v\n", pr.URL, err)
-		return reReviewError
-	}
+	var issue multicaIssue
+	var resolvedFromCache bool
 
-	issue, found := selectMatchingMulticaIssue(issues, expectedTitle)
-	if !found {
-		fmt.Printf("no multica ticket found for pr %s (title %s)\n", pr.URL, expectedTitle)
-		return reReviewNoTicket
-	}
-
-	switch issue.Status {
-	case "todo", "in_progress", "backlog":
-		return reReviewSkippedStatus
-	}
-
-	ticketRef := cmp.Or(issue.Identifier, issue.ID)
-
-	// Search results strip metadata; fetch the full issue so triage_last_rereview_sha works.
-	fullIssue, err := multica.GetIssue(ctx, issue.ID)
-	if err != nil {
-		fmt.Printf("error fetching multica issue %s (%s): %v\n", ticketRef, pr.URL, err)
-		return reReviewError
-	}
-	if fullIssue.ID != "" {
-		issue = fullIssue
-		ticketRef = cmp.Or(issue.Identifier, issue.ID)
-		switch issue.Status {
-		case "todo", "in_progress", "backlog":
-			return reReviewSkippedStatus
+	// Cache fast path #2: fetch known Multica issue ID directly, skipping SearchIssues.
+	if stored.MulticaIssueID != "" {
+		fullIssue, err := multica.GetIssue(ctx, stored.MulticaIssueID)
+		if err == nil && fullIssue.ID != "" && fullIssue.Status != "cancelled" && fullIssue.Title == expectedTitle {
+			issue = fullIssue
+			resolvedFromCache = true
+		} else if !dryRun {
+			_ = store.ClearMulticaTicket(ctx, pr.URL)
 		}
 	}
 
+	if !resolvedFromCache {
+		issues, err := multica.SearchIssues(ctx, expectedTitle)
+		if err != nil {
+			fmt.Printf("error searching multica ticket for pr %s: %v\n", pr.URL, err)
+			return reReviewError
+		}
+
+		var found bool
+		issue, found = selectMatchingMulticaIssue(issues, expectedTitle)
+		if !found {
+			fmt.Printf("no multica ticket found for pr %s (title %s)\n", pr.URL, expectedTitle)
+			return reReviewNoTicket
+		}
+
+		switch issue.Status {
+		case "todo", "in_progress", "backlog":
+			if !dryRun && stored.MulticaIssueID != issue.ID {
+				_ = store.SaveMulticaTicket(ctx, pr.URL, issue.ID, issue.Identifier, issue.Status, "", time.Now().UTC())
+			}
+			return reReviewSkippedStatus
+		}
+
+		ticketRef := cmp.Or(issue.Identifier, issue.ID)
+
+		// Search results strip metadata; fetch the full issue so triage_last_rereview_sha works.
+		fullIssue, err := multica.GetIssue(ctx, issue.ID)
+		if err != nil {
+			fmt.Printf("error fetching multica issue %s (%s): %v\n", ticketRef, pr.URL, err)
+			return reReviewError
+		}
+		if fullIssue.ID != "" {
+			issue = fullIssue
+		}
+	}
+
+	ticketRef := cmp.Or(issue.Identifier, issue.ID)
+	switch issue.Status {
+	case "todo", "in_progress", "backlog":
+		if !dryRun && (stored.MulticaIssueID != issue.ID || stored.MulticaStatus != issue.Status) {
+			_ = store.SaveMulticaTicket(ctx, pr.URL, issue.ID, issue.Identifier, issue.Status, "", time.Now().UTC())
+		}
+		return reReviewSkippedStatus
+	}
+
 	if lastKey, ok := issue.Metadata[multicaReReviewMetaKey].(string); ok && lastKey == trigger.Key {
+		if !dryRun {
+			_ = store.SaveMulticaTicket(ctx, pr.URL, issue.ID, issue.Identifier, issue.Status, trigger.Key, time.Now().UTC())
+		}
 		return reReviewAlreadyRequested
 	}
 
@@ -792,6 +993,9 @@ func reReviewPR(ctx context.Context, multica MulticaClient, pr PullRequestDetail
 		return reReviewError
 	}
 	if active {
+		if !dryRun && (stored.MulticaIssueID != issue.ID || stored.MulticaStatus != issue.Status) {
+			_ = store.SaveMulticaTicket(ctx, pr.URL, issue.ID, issue.Identifier, issue.Status, "", time.Now().UTC())
+		}
 		return reReviewActiveRun
 	}
 
@@ -805,6 +1009,7 @@ func reReviewPR(ctx context.Context, multica MulticaClient, pr PullRequestDetail
 			if err := multica.SetMetadata(ctx, issue.ID, multicaReReviewMetaKey, trigger.Key); err != nil {
 				fmt.Printf("warning: failed to backfill multica metadata for %s (%s): %v\n", ticketRef, pr.URL, err)
 			}
+			_ = store.SaveMulticaTicket(ctx, pr.URL, issue.ID, issue.Identifier, issue.Status, trigger.Key, time.Now().UTC())
 		}
 		return reReviewAlreadyRequested
 	}
@@ -834,13 +1039,26 @@ func reReviewPR(ctx context.Context, multica MulticaClient, pr PullRequestDetail
 	if err := multica.SetMetadata(ctx, issue.ID, multicaReReviewMetaKey, trigger.Key); err != nil {
 		fmt.Printf("warning: failed to set multica metadata for %s (%s): %v\n", ticketRef, pr.URL, err)
 	}
+	now := time.Now().UTC()
+	_ = store.SaveMulticaTicket(ctx, pr.URL, issue.ID, issue.Identifier, issue.Status, trigger.Key, now)
+	_ = store.RecordPREvent(ctx, PREvent{
+		RunID:     runID,
+		At:        now,
+		PRURL:     pr.URL,
+		Author:    pr.Author,
+		EventType: "rereview_sent",
+		Detail:    detail,
+	})
 
 	fmt.Printf("commented %q on multica issue %s for pr %s (%s)\n",
 		multicaReReviewComment, ticketRef, pr.URL, detail)
 	return reReviewCommented
 }
 
-func triggerReReviews(ctx context.Context, multica MulticaClient, allPRDetails map[string]PullRequestDetail, prItems []ProjectItem, newlyAddedPRURLs []string) {
+func triggerReReviews(ctx context.Context, multica MulticaClient, store Store, runID int64, storedStates map[string]StoredPRState, allPRDetails map[string]PullRequestDetail, prItems []ProjectItem, newlyAddedPRURLs []string) (int, int) {
+	if store == nil {
+		store = noopStore{}
+	}
 	dryRun := os.Getenv(multicaReReviewDryRunEnv) != ""
 
 	newlyAdded := make(map[string]bool, len(newlyAddedPRURLs))
@@ -873,9 +1091,10 @@ func triggerReReviews(ctx context.Context, multica MulticaClient, allPRDetails m
 			continue
 		}
 
+		stored := storedStates[url]
 		candidates++
 		wp.Submit(func() {
-			counts[reReviewPR(ctx, multica, pr, trigger, repoName, prNumber, dryRun)].Add(1)
+			counts[reReviewPR(ctx, multica, store, runID, stored, pr, trigger, repoName, prNumber, dryRun)].Add(1)
 		})
 	}
 	wp.StopWait()
@@ -887,4 +1106,5 @@ func triggerReReviews(ctx context.Context, multica MulticaClient, allPRDetails m
 		fmt.Printf("rereview: %d candidates, %d commented, %d already-requested, %d active-run, %d no-ticket, %d skipped-status, %d errors\n",
 			candidates, counts[reReviewCommented].Load(), counts[reReviewAlreadyRequested].Load(), counts[reReviewActiveRun].Load(), counts[reReviewNoTicket].Load(), counts[reReviewSkippedStatus].Load(), counts[reReviewError].Load())
 	}
+	return int(counts[reReviewCommented].Load()), int(counts[reReviewError].Load())
 }

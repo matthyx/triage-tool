@@ -112,10 +112,12 @@ evaluated for automated review, the tool first applies pre-Multica gates:
   eligible for automated Multica tickets. Newer PRs beyond slot 5 are still tracked on the
   PR board, do not open a Multica ticket, and receive a one-time GitHub comment marked
   with `<!-- triage-tool:pr-limit -->` explaining the cap and linking `#kubescape-dev`.
-- **Automatic promotion:** When earlier PRs are merged or closed and a previously held PR
-  (marked with `<!-- triage-tool:pr-limit -->`) moves into the author's oldest 5 open PRs,
-  the next run searches Multica and creates its review ticket if none exists yet (and no
-  formal `myTeam` review has been submitted).
+- **Automatic promotion:** When a previously held PR (marked with
+  `<!-- triage-tool:pr-limit -->` in GitHub or durably recorded in SQLite) belongs to an
+  author whose open PR count across `kubescape` has dropped to **5 or fewer**, the next run
+  searches Multica and creates its review ticket if none exists yet (and no formal `myTeam`
+  review has been submitted). For newly added PRs without a prior limit comment, the oldest
+  5 open PRs still receive tickets immediately.
 
 For eligible PRs, the tool creates a Multica task assigned to
 `Codex`. Its review instructions live in
@@ -148,11 +150,30 @@ When triggered, it searches Multica for the matching non-cancelled ticket titled
 
 Comments use `--idempotency-key triage-rereview-<key>` and record `triage_last_rereview_sha` in ticket metadata so repeated runs do not re-trigger for the same update.
 
+## Diagnostics & Caching (SQLite)
+
+By default, `triage-tool` persists run history, durable PR state (including `pr-limit`
+comment timestamps that survive past GitHub's 30-comment fetch window), contributor
+open-PR snapshots, Multica ticket/re-review caches, and TTL-cached GitHub metadata
+(project IDs, board options, and repository label IDs) in a pure-Go SQLite database at
+`~/.cache/triage-tool/triage.db` (via `os.UserCacheDir()`).
+
+Run `triage-tool stats` to inspect periodic diagnostics offline (no `GITHUB_TOKEN` required):
+
+```bash
+triage-tool stats --since 7d
+```
+
+Flags:
+- `--since` — lookback window (e.g. `24h`, `7d`, `30d`; default `7d`).
+- `--db` — override database path (defaults to `TRIAGE_DB_PATH` or `~/.cache/triage-tool/triage.db`).
+
 ## Environment variables
 
 | Variable | Purpose |
 | --- | --- |
-| `GITHUB_TOKEN` | **Required.** Token for the GraphQL API. Also read from a `.env` file. |
+| `GITHUB_TOKEN` | **Required** (except for `stats`). Token for the GraphQL API. Also read from a `.env` file. |
+| `TRIAGE_DB_PATH` | Path to the SQLite diagnostics/cache database. Defaults to `$XDG_CACHE_HOME/triage-tool/triage.db`. Set to `off` (or `none`/`false`/`0`) to disable persistence. |
 | `TRIAGE_ROUTING_DRY_RUN` | When set to any non-empty value, board routing and label management run in dry-run mode and log intended mutations without writing to GitHub. |
 | `TRIAGE_MULTICA_DRY_RUN` | When set to any non-empty value, Multica ticket creation, promotion, and GitHub PR-limit comments run in dry-run mode and log intended actions without writing to Multica or GitHub. |
 | `TRIAGE_REREVIEW_DRY_RUN` | When set to any non-empty value, Multica re-review checks run in dry-run mode and log intended `"check again"` comments without writing comments or metadata to Multica. |
