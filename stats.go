@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +28,17 @@ func parseSinceDuration(s string) (time.Duration, error) {
 		return 0, fmt.Errorf("invalid duration %q", s)
 	}
 	return d, nil
+}
+
+func formatRunDuration(ms float64) string {
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", int(ms))
+	}
+	if ms < 60_000 {
+		return fmt.Sprintf("%.1fs", ms/1000)
+	}
+	totalSec := int(math.Round(ms / 1000))
+	return fmt.Sprintf("%dm%02ds", totalSec/60, totalSec%60)
 }
 
 func formatHoldDuration(seconds float64) string {
@@ -55,20 +67,19 @@ func printStatsReport(w io.Writer, r StatsReport, sinceLabel string) {
 
 	fmt.Fprintf(w, "\nRuns\n")
 	fmt.Fprintf(w, "  Count:        %d (%s -> %s)\n", r.RunCount, r.FirstRunAt.Format("2006-01-02 15:04"), r.LastRunAt.Format("2006-01-02 15:04"))
-	fmt.Fprintf(w, "  Avg duration: %s (max %s)\n", formatHoldDuration(r.AvgDurationMs/1000), formatHoldDuration(float64(r.MaxDurationMs)/1000))
+	fmt.Fprintf(w, "  Avg duration: %s (max %s)\n", formatRunDuration(r.AvgDurationMs), formatRunDuration(float64(r.MaxDurationMs)))
 	fmt.Fprintf(w, "  Total errors: %d\n", r.TotalErrors)
 
 	fmt.Fprintf(w, "\nMultica & %d-PR Cap\n", maxOpenPRsPerContributor)
-	fmt.Fprintf(w, "  Tickets created:      %d\n", r.TicketsCreated)
-	fmt.Fprintf(w, "  Tickets promoted:     %d\n", r.TicketsPromoted)
-	fmt.Fprintf(w, "  Re-reviews sent:      %d\n", r.ReReviewsSent)
-	fmt.Fprintf(w, "  pr-limit comments:    %d\n", r.LimitComments)
-	fmt.Fprintf(w, "  Held PRs (unique):    %d (%d authors)\n", r.HeldPRsUnique, r.HeldAuthorsUnique)
-	fmt.Fprintf(w, "  Held outcomes:        %d promoted, %d closed, %d still open\n", r.PromotedAfterLimit, r.ClosedAfterLimit, r.StillHeldOpen)
+	fmt.Fprintf(w, "  Tickets created:       %d\n", r.TicketsCreated)
+	fmt.Fprintf(w, "  Tickets promoted:      %d\n", r.TicketsPromoted)
+	fmt.Fprintf(w, "  Re-reviews sent:       %d\n", r.ReReviewsSent)
+	fmt.Fprintf(w, "  New pr-limit comments: %d (%d unique PRs, %d authors)\n", r.LimitComments, r.HeldPRsUnique, r.HeldAuthorsUnique)
+	fmt.Fprintf(w, "  Tracked held PRs:      %d promoted, %d closed, %d still open\n", r.PromotedAfterLimit, r.ClosedAfterLimit, r.StillHeldOpen)
 	if r.PromotedAfterLimit > 0 || r.ClosedAfterLimit > 0 {
-		fmt.Fprintf(w, "  Median hold time:     %s\n", formatHoldDuration(r.MedianHoldSeconds))
+		fmt.Fprintf(w, "  Median hold time:      %s\n", formatHoldDuration(r.MedianHoldSeconds))
 	}
-	fmt.Fprintf(w, "  Authors dropped <=%d:  %d / %d\n", maxOpenPRsPerContributor, r.AuthorsDroppedToCap, r.HeldAuthorsUnique)
+	fmt.Fprintf(w, "  Authors dropped <=%d:   %d / %d\n", maxOpenPRsPerContributor, r.AuthorsDroppedToCap, r.HeldAuthorsUnique)
 
 	if len(r.RepeatFlooders) > 0 {
 		fmt.Fprintf(w, "\nOpened PRs After Warning\n")

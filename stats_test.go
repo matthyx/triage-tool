@@ -31,6 +31,23 @@ func TestParseSinceDuration(t *testing.T) {
 	}
 }
 
+func TestFormatRunDuration(t *testing.T) {
+	tests := []struct {
+		ms   float64
+		want string
+	}{
+		{ms: 420, want: "420ms"},
+		{ms: 4500, want: "4.5s"},
+		{ms: 78461, want: "1m18s"},
+		{ms: 120000, want: "2m00s"},
+	}
+	for _, tc := range tests {
+		if got := formatRunDuration(tc.ms); got != tc.want {
+			t.Errorf("formatRunDuration(%v) = %q, want %q", tc.ms, got, tc.want)
+		}
+	}
+}
+
 func TestPrintStatsReport(t *testing.T) {
 	var emptyBuf bytes.Buffer
 	printStatsReport(&emptyBuf, StatsReport{}, "7d")
@@ -70,10 +87,11 @@ func TestPrintStatsReport(t *testing.T) {
 	for _, want := range []string{
 		"Triage diagnostics (last 7d)",
 		"Count:        4",
-		"pr-limit comments:    8",
-		"Held outcomes:        3 promoted, 1 closed, 4 still open",
-		"Median hold time:     1.5h",
-		"Authors dropped <=5:  1 / 2",
+		"Avg duration: 4.5s (max 9.0s)",
+		"New pr-limit comments: 8 (8 unique PRs, 2 authors)",
+		"Tracked held PRs:      3 promoted, 1 closed, 4 still open",
+		"Median hold time:      1.5h",
+		"Authors dropped <=5:   1 / 2",
 		"flooder",
 		"+10 PRs",
 		"Top Contributors (Latest Run)",
