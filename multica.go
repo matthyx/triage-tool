@@ -53,7 +53,7 @@ func parsePRRepoAndNumber(urlStr string) (repo string, number string, ok bool) {
 
 // MulticaClient abstracts Multica CLI operations used by triage workflows.
 type MulticaClient interface {
-	CreateIssue(ctx context.Context, repoName, prNumber, fullURL string) error
+	CreateIssue(ctx context.Context, repoName, prNumber, fullURL string) (multicaIssue, error)
 	SearchIssues(ctx context.Context, query string) ([]multicaIssue, error)
 	GetIssue(ctx context.Context, issueID string) (multicaIssue, error)
 	HasActiveRuns(ctx context.Context, issueID string) (bool, error)
@@ -90,17 +90,40 @@ func runMulticaOutput(ctx context.Context, args ...string) ([]byte, error) {
 	return out, nil
 }
 
-func (c *RealMulticaClient) CreateIssue(ctx context.Context, repoName, prNumber, fullURL string) error {
+func parseCreatedMulticaIssue(out []byte) multicaIssue {
+	trimmed := strings.TrimSpace(string(out))
+	if trimmed == "" {
+		return multicaIssue{}
+	}
+	var issue multicaIssue
+	if err := json.Unmarshal([]byte(trimmed), &issue); err == nil && issue.ID != "" {
+		return issue
+	}
+	var wrapped struct {
+		Issue multicaIssue `json:"issue"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &wrapped); err == nil && wrapped.Issue.ID != "" {
+		return wrapped.Issue
+	}
+	return multicaIssue{}
+}
+
+func (c *RealMulticaClient) CreateIssue(ctx context.Context, repoName, prNumber, fullURL string) (multicaIssue, error) {
 	title := fmt.Sprintf("%s %s", repoName, prNumber)
 	description, err := renderPRReviewPrompt(fullURL)
 	if err != nil {
-		return fmt.Errorf("render PR review prompt: %w", err)
+		return multicaIssue{}, fmt.Errorf("render PR review prompt: %w", err)
 	}
-	return runMultica(ctx, "issue", "create",
+	out, err := runMulticaOutput(ctx, "issue", "create",
 		"--assignee", "Codex",
 		"--title", title,
 		"--description", description,
+		"--output", "json",
 	)
+	if err != nil {
+		return multicaIssue{}, err
+	}
+	return parseCreatedMulticaIssue(out), nil
 }
 
 func (c *RealMulticaClient) SearchIssues(ctx context.Context, query string) ([]multicaIssue, error) {

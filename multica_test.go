@@ -56,12 +56,17 @@ func TestMulticaIssueInvocation(t *testing.T) {
 	capture := filepath.Join(dir, "args")
 	t.Setenv("MULTICA_TEST_ARGS", capture)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if err := os.WriteFile(filepath.Join(dir, "multica"), []byte("#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$MULTICA_TEST_ARGS\"\n"), 0o700); err != nil {
+	script := "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$MULTICA_TEST_ARGS\"\nprintf '{\"id\":\"iss-808\",\"identifier\":\"KUB-808\",\"title\":\"node-agent 808\",\"status\":\"todo\"}'\n"
+	if err := os.WriteFile(filepath.Join(dir, "multica"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	url := "https://github.com/kubescape/node-agent/pull/808"
-	if err := NewRealMulticaClient().CreateIssue(t.Context(), "node-agent", "808", url); err != nil {
+	gotIssue, err := NewRealMulticaClient().CreateIssue(t.Context(), "node-agent", "808", url)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if gotIssue.ID != "iss-808" || gotIssue.Identifier != "KUB-808" || gotIssue.Status != "todo" {
+		t.Fatalf("unexpected created issue: %+v", gotIssue)
 	}
 	data, err := os.ReadFile(capture)
 	if err != nil {
@@ -69,7 +74,8 @@ func TestMulticaIssueInvocation(t *testing.T) {
 	}
 	args := strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
 	wantPrefix := []string{"issue", "create", "--assignee", "Codex", "--title", "node-agent 808", "--description"}
-	if len(args) != 8 || !slices.Equal(args[:7], wantPrefix) {
+	wantSuffix := []string{"--output", "json"}
+	if len(args) != 10 || !slices.Equal(args[:7], wantPrefix) || !slices.Equal(args[8:], wantSuffix) {
 		t.Fatalf("unexpected command arguments: %q", args)
 	}
 	wantDescription, err := renderPRReviewPrompt(url)
@@ -78,6 +84,43 @@ func TestMulticaIssueInvocation(t *testing.T) {
 	}
 	if args[7] != wantDescription || !strings.Contains(args[7], url) || strings.Contains(args[7], "{{.PRURL}}") {
 		t.Fatalf("unexpected description: %q", args[7])
+	}
+}
+
+func TestParseCreatedMulticaIssue(t *testing.T) {
+	tests := []struct {
+		name string
+		out  string
+		want multicaIssue
+	}{
+		{
+			name: "direct issue json",
+			out:  `{"id":"iss-1","identifier":"KUB-1","title":"repo 1","status":"todo"}`,
+			want: multicaIssue{ID: "iss-1", Identifier: "KUB-1", Title: "repo 1", Status: "todo"},
+		},
+		{
+			name: "wrapped issue json",
+			out:  `{"issue":{"id":"iss-2","identifier":"KUB-2","title":"repo 2","status":"in_progress"}}`,
+			want: multicaIssue{ID: "iss-2", Identifier: "KUB-2", Title: "repo 2", Status: "in_progress"},
+		},
+		{
+			name: "empty output",
+			out:  "   ",
+			want: multicaIssue{},
+		},
+		{
+			name: "non-json output ignored safely",
+			out:  "Created KUB-3",
+			want: multicaIssue{},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseCreatedMulticaIssue([]byte(tc.out))
+			if got.ID != tc.want.ID || got.Identifier != tc.want.Identifier || got.Title != tc.want.Title || got.Status != tc.want.Status {
+				t.Errorf("parseCreatedMulticaIssue(%q) = %+v, want %+v", tc.out, got, tc.want)
+			}
+		})
 	}
 }
 

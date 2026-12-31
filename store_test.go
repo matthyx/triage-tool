@@ -170,14 +170,19 @@ func TestSQLiteStore_QueryStats(t *testing.T) {
 		{RunID: r1, At: t0, Author: "bob", OpenPRs: 6, HeldPRs: 1},
 	})
 
-	// Run 2: alice opened PR 7 after warning (total 7); bob closed earlier PRs and dropped to 4, promoting bobP6.
+	// Run 2: alice opened PR 7 after warning (while over cap, hit commented_limit);
+	// bob complied, dropped to 4, promoted bobP6, and opened compliant bobP7 (no commented_limit).
 	r2, _ := store.StartRun(ctx, t1)
 	_ = store.FinishRun(ctx, RunRecord{ID: r2, DurationMs: 4000, MulticaPromoted: 1, ReReviewSent: 3})
+	bobP7 := "https://github.com/kubescape/r/pull/17" // opened after complying (under cap)
 	_, _ = store.SyncOpenPRs(ctx, r2, t1, map[string]PullRequestDetail{
 		aliceP6: {URL: aliceP6, Author: "alice", CreatedAt: t0.Add(-time.Hour)},
 		aliceP7: {URL: aliceP7, Author: "alice", CreatedAt: t0.Add(time.Hour)},
 		bobP6:   {URL: bobP6, Author: "bob", CreatedAt: t0.Add(-time.Hour)},
+		bobP7:   {URL: bobP7, Author: "bob", CreatedAt: t0.Add(time.Hour)},
 	})
+	_ = store.MarkPRLimitCommented(ctx, aliceP7, t1)
+	_ = store.RecordPREvent(ctx, PREvent{RunID: r2, At: t1, PRURL: aliceP7, Author: "alice", EventType: "commented_limit", AuthorRank: 6, AuthorTotal: 7})
 	_ = store.RecordPREvent(ctx, PREvent{RunID: r2, At: t1, PRURL: bobP6, Author: "bob", EventType: "promoted", AuthorRank: 3, AuthorTotal: 4})
 	_ = store.RecordContributorSnapshots(ctx, []ContributorSnapshot{
 		{RunID: r2, At: t1, Author: "alice", OpenPRs: 7, DraftPRs: 1, ConflictingPRs: 2, HeldPRs: 2},
@@ -190,6 +195,7 @@ func TestSQLiteStore_QueryStats(t *testing.T) {
 	_, _ = store.SyncOpenPRs(ctx, r3, t2, map[string]PullRequestDetail{
 		aliceP7: {URL: aliceP7, Author: "alice", CreatedAt: t0.Add(time.Hour)},
 		bobP6:   {URL: bobP6, Author: "bob", CreatedAt: t0.Add(-time.Hour)},
+		bobP7:   {URL: bobP7, Author: "bob", CreatedAt: t0.Add(time.Hour)},
 	})
 	_ = store.RecordContributorSnapshots(ctx, []ContributorSnapshot{
 		{RunID: r3, At: t2, Author: "alice", OpenPRs: 6, DraftPRs: 1, ConflictingPRs: 1, HeldPRs: 1},
@@ -206,10 +212,10 @@ func TestSQLiteStore_QueryStats(t *testing.T) {
 	if rep.TicketsCreated != 10 || rep.TicketsPromoted != 1 || rep.LimitComments != 2 || rep.ReReviewsSent != 3 {
 		t.Errorf("unexpected multica totals: %+v", rep)
 	}
-	if rep.HeldPRsUnique != 2 || rep.HeldAuthorsUnique != 2 {
+	if rep.HeldPRsUnique != 3 || rep.HeldAuthorsUnique != 2 {
 		t.Errorf("unexpected held counts: %+v", rep)
 	}
-	if rep.PromotedAfterLimit != 1 || rep.ClosedAfterLimit != 1 || rep.StillHeldOpen != 0 {
+	if rep.PromotedAfterLimit != 1 || rep.ClosedAfterLimit != 1 || rep.StillHeldOpen != 1 {
 		t.Errorf("unexpected held outcomes: %+v", rep)
 	}
 	// Median of 2h (7200s) and 4h (14400s) = 3h (10800s).

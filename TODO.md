@@ -1,23 +1,17 @@
 # TODO
 
-Evidence-gated follow-ups to revisit after collecting a week of runs via `triage-tool stats --since 7d`.
+Evidence-gated follow-ups based on `triage-tool stats --since 7d`.
 
-- [ ] **Cap re-reviews on pre-cap backlog PRs**
-  - **Context:** `syncMulticaTickets` gates *new* tickets and promotions at 5 open PRs per non-team, non-bot contributor, but `triggerReReviews` still fires on any already-ticketed PR (including pre-cap PRs beyond slot 5).
-  - **Trigger:** If `pr_events` shows heavy over-cap authors burning Codex runs on old `#6+` PRs, restrict `triggerReReviews` to `slot.Rank < maxOpenPRsPerContributor` (keeping oldest 5 eligible to avoid deadlock).
-  - **Check query:**
-    ```sql
-    SELECT author, COUNT(*) AS rereviews
-    FROM pr_events
-    WHERE event_type = 'rereview_sent' AND at >= datetime('now', '-7 days')
-    GROUP BY author
-    ORDER BY rereviews DESC;
-    ```
-
-- [ ] **Cache `multica_issue_id` at ticket creation time**
-  - **Context:** `RealMulticaClient.CreateIssue` currently discards stdout, so a PR's first re-review still runs one `multica issue search` before caching the ticket ID.
-  - **Change:** Pass `--output json` to `multica issue create` and persist the returned `id`, `identifier`, and `status` into `pr_state` via `SaveMulticaTicket` (after verifying the CLI's JSON output shape).
+## Open
 
 - [ ] **Prune old SQLite diagnostics rows (if DB grows)**
-  - **Context:** At ~192 KB after 2 runs, growth is minimal (~42 snapshot rows/run).
+  - **Context:** ~648 KB after 5 days / 21 runs (~47 MB/year).
   - **Trigger:** Only needed if running at high frequency long-term; add a 90-day retention prune on `contributor_snapshots`, `pr_events`, and `runs`.
+
+## Resolved
+
+- [x] **Cache `multica_issue_id` at ticket creation time**
+  - **Outcome:** Implemented via `multica issue create --output json` and `SaveMulticaTicket` in `syncMulticaTickets`. 5-day stats showed 164/252 (65%) newly created/promoted tickets later got re-reviewed, making this a clear win.
+
+- [x] **Evaluate capping re-reviews on pre-cap backlog PRs**
+  - **Outcome:** Dropped after 5-day stats showed only 59/381 (15%) re-reviews occurred while an author was over cap, and almost all targeted their ≤5 active PRs rather than old `#6+` backlog PRs.

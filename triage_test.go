@@ -397,11 +397,11 @@ func TestUntrackedPRRoutingAndMultica(t *testing.T) {
 	var updates []fieldUpdate
 
 	mockMultica := &MockMulticaClient{
-		CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+		CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) (multicaIssue, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			multicaCreated = append(multicaCreated, fullURL)
-			return nil
+			return multicaIssue{}, nil
 		},
 	}
 
@@ -1042,9 +1042,9 @@ func TestTriggerReReviews(t *testing.T) {
 			nil,
 			nil,
 		)
-		mc.CreateIssueFunc = func(ctx context.Context, repoName, prNumber, fullURL string) error {
+		mc.CreateIssueFunc = func(ctx context.Context, repoName, prNumber, fullURL string) (multicaIssue, error) {
 			created = append(created, fullURL)
-			return nil
+			return multicaIssue{}, nil
 		}
 
 		trackedPR := makePR(1, newSHA1)
@@ -1156,11 +1156,11 @@ func TestUntrackedDraftAndConflictingPRsDeferred(t *testing.T) {
 	}
 
 	mockMultica := &MockMulticaClient{
-		CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+		CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) (multicaIssue, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			createdMultica = append(createdMultica, fullURL)
-			return nil
+			return multicaIssue{}, nil
 		},
 	}
 
@@ -1229,11 +1229,11 @@ func TestSyncMulticaTickets(t *testing.T) {
 			},
 		}
 		mc := &MockMulticaClient{
-			CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+			CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) (multicaIssue, error) {
 				mu.Lock()
 				defer mu.Unlock()
 				created = append(created, fullURL)
-				return nil
+				return multicaIssue{}, nil
 			},
 		}
 
@@ -1304,9 +1304,9 @@ func TestSyncMulticaTickets(t *testing.T) {
 				searchCalls.Add(1)
 				return nil, nil
 			},
-			CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+			CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) (multicaIssue, error) {
 				createCalls.Add(1)
-				return nil
+				return multicaIssue{}, nil
 			},
 		}
 
@@ -1362,11 +1362,11 @@ func TestSyncMulticaTickets(t *testing.T) {
 				}
 				return nil, nil
 			},
-			CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+			CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) (multicaIssue, error) {
 				mu.Lock()
 				defer mu.Unlock()
 				created = append(created, fullURL)
-				return nil
+				return multicaIssue{}, nil
 			},
 		}
 
@@ -1413,9 +1413,9 @@ func TestSyncMulticaTickets(t *testing.T) {
 			},
 		}
 		mc := &MockMulticaClient{
-			CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+			CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) (multicaIssue, error) {
 				writes.Add(1)
-				return nil
+				return multicaIssue{}, nil
 			},
 		}
 
@@ -1453,9 +1453,9 @@ func TestSyncMulticaTickets(t *testing.T) {
 				searchCalls.Add(1)
 				return nil, nil
 			},
-			CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+			CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) (multicaIssue, error) {
 				createCalls.Add(1)
-				return nil
+				return multicaIssue{}, nil
 			},
 		}
 
@@ -1603,9 +1603,20 @@ func TestRunWithStore_EndToEndAndCaching(t *testing.T) {
 			addCommentCalls.Add(1)
 			return nil
 		},
-		CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) error {
+		CreateIssueFunc: func(ctx context.Context, repoName, prNumber, fullURL string) (multicaIssue, error) {
 			createCalls.Add(1)
-			return nil
+			title := repoName + " " + prNumber
+			iss := multicaIssue{
+				ID:         "iss-" + prNumber,
+				Identifier: "KUB-" + prNumber,
+				Title:      title,
+				Status:     "in_review",
+				Metadata:   map[string]any{},
+			}
+			mu.Lock()
+			knownTickets[title] = iss
+			mu.Unlock()
+			return iss, nil
 		},
 	}
 
@@ -1641,9 +1652,13 @@ func TestRunWithStore_EndToEndAndCaching(t *testing.T) {
 			searchCalls.Load(), getCalls.Load(), addCommentCalls.Load(), createCalls.Load(), ghCommentCalls.Load())
 	}
 
-	// Run 3: alice closes PR 1 (total drops to 5 -> PR 6 promotes) + PR 100 gets new commit (skips SearchIssues!).
+	// Run 3: alice closes PR 1 (total drops to 5 -> PR 6 promotes), PR 100 gets new commit (skips SearchIssues!),
+	// AND newly created PR 2 (whose ticket ID was cached at create time in Run 1) gets a review+new commit -> skips SearchIssues!
+	alicePR2 := makeAlicePR(2)
+	alicePR2.HeadRefOid = newSHA2
+	alicePR2.Conversation = []CommentEvent{{Login: "matthyx", At: base, State: reviewChangesRequested, CommitOID: oldSHA}}
 	currentPRs = []PullRequestDetail{
-		makeAlicePR(2), makeAlicePR(3), makeAlicePR(4), makeAlicePR(5), makeAlicePR(6),
+		alicePR2, makeAlicePR(3), makeAlicePR(4), makeAlicePR(5), makeAlicePR(6),
 		{
 			ID: "id-100", URL: reRevURL, Repository: "kubescape/repo1", Author: "bob", CreatedAt: base,
 			HeadRefOid:   newSHA2,
@@ -1656,19 +1671,19 @@ func TestRunWithStore_EndToEndAndCaching(t *testing.T) {
 	createCalls.Store(0)
 
 	captureOutput(t, func() { RunWithStore(t.Context(), gh, mc, store) })
-	if createCalls.Load() != 1 || addCommentCalls.Load() != 1 {
-		t.Fatalf("run 3 expected promote=1 rereview=1, got create=%d rereview=%d", createCalls.Load(), addCommentCalls.Load())
+	if createCalls.Load() != 1 || addCommentCalls.Load() != 2 {
+		t.Fatalf("run 3 expected promote=1 rereview=2, got create=%d rereview=%d", createCalls.Load(), addCommentCalls.Load())
 	}
-	// Only promotion searches once (for repo1 6); re-review PR 100 skips SearchIssues and uses GetIssue(cachedID).
-	if searchCalls.Load() != 1 || getCalls.Load() != 1 {
-		t.Fatalf("run 3 expected search=1 (promotion only) and get=1 (cached re-review), got search=%d get=%d", searchCalls.Load(), getCalls.Load())
+	// Only promotion searches once (for repo1 6); both re-reviews (PR 100 and PR 2) skip SearchIssues and use GetIssue(cachedID).
+	if searchCalls.Load() != 1 || getCalls.Load() != 2 {
+		t.Fatalf("run 3 expected search=1 (promotion only) and get=2 (cached re-reviews), got search=%d get=%d", searchCalls.Load(), getCalls.Load())
 	}
 
 	rep, err := store.QueryStats(t.Context(), time.Now().UTC().Add(-24*time.Hour))
 	if err != nil {
 		t.Fatalf("QueryStats() error = %v", err)
 	}
-	if rep.RunCount != 3 || rep.TicketsCreated != 5 || rep.TicketsPromoted != 1 || rep.LimitComments != 1 || rep.ReReviewsSent != 2 || rep.PromotedAfterLimit != 1 {
+	if rep.RunCount != 3 || rep.TicketsCreated != 5 || rep.TicketsPromoted != 1 || rep.LimitComments != 1 || rep.ReReviewsSent != 3 || rep.PromotedAfterLimit != 1 {
 		t.Errorf("unexpected end-to-end stats: %+v", rep)
 	}
 }

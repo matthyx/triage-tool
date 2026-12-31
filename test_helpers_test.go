@@ -13,7 +13,7 @@ import (
 )
 
 type MockMulticaClient struct {
-	CreateIssueFunc   func(ctx context.Context, repoName, prNumber, fullURL string) error
+	CreateIssueFunc   func(ctx context.Context, repoName, prNumber, fullURL string) (multicaIssue, error)
 	SearchIssuesFunc  func(ctx context.Context, query string) ([]multicaIssue, error)
 	GetIssueFunc      func(ctx context.Context, issueID string) (multicaIssue, error)
 	HasActiveRunsFunc func(ctx context.Context, issueID string) (bool, error)
@@ -22,11 +22,11 @@ type MockMulticaClient struct {
 	SetMetadataFunc   func(ctx context.Context, issueID, key, value string) error
 }
 
-func (m *MockMulticaClient) CreateIssue(ctx context.Context, repoName, prNumber, fullURL string) error {
+func (m *MockMulticaClient) CreateIssue(ctx context.Context, repoName, prNumber, fullURL string) (multicaIssue, error) {
 	if m.CreateIssueFunc != nil {
 		return m.CreateIssueFunc(ctx, repoName, prNumber, fullURL)
 	}
-	return nil
+	return multicaIssue{}, nil
 }
 
 func (m *MockMulticaClient) SearchIssues(ctx context.Context, query string) ([]multicaIssue, error) {

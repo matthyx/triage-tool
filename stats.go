@@ -82,7 +82,7 @@ func printStatsReport(w io.Writer, r StatsReport, sinceLabel string) {
 	fmt.Fprintf(w, "  Authors dropped <=%d:   %d / %d\n", maxOpenPRsPerContributor, r.AuthorsDroppedToCap, r.HeldAuthorsUnique)
 
 	if len(r.RepeatFlooders) > 0 {
-		fmt.Fprintf(w, "\nOpened PRs After Warning\n")
+		fmt.Fprintf(w, "\nOpened PRs While Over Cap (After Warning)\n")
 		for _, f := range r.RepeatFlooders {
 			fmt.Fprintf(w, "  %-22s +%d PRs after %s (now %d open)\n",
 				f.Author, f.PostWarningPRs, f.FirstWarnedAt.Format("2006-01-02 15:04"), f.CurrentOpenPRs)

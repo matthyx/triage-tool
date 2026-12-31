@@ -878,9 +878,14 @@ WHERE author = ? AND at > ? AND open_prs <= ?`,
 
 		var postWarnCount int
 		if err := s.db.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM pr_state
-WHERE author = ? AND created_at > ?`,
-			author, warnStr,
+SELECT COUNT(DISTINCT e.pr_url)
+FROM pr_events e
+JOIN pr_state p ON p.pr_url = e.pr_url
+WHERE e.author = ?
+  AND e.event_type = 'commented_limit'
+  AND e.at >= ?
+  AND p.created_at > ?`,
+			author, sinceStr, warnStr,
 		).Scan(&postWarnCount); err != nil {
 			return r, err
 		}

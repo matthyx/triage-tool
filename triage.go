@@ -461,14 +461,21 @@ func syncMulticaTickets(ctx context.Context, client GHClient, multica MulticaCli
 					wouldCreate.Add(1)
 					return
 				}
-				if err := multica.CreateIssue(ctx, repoName, prNumber, url); err != nil {
+				iss, err := multica.CreateIssue(ctx, repoName, prNumber, url)
+				if err != nil {
 					fmt.Printf("error creating multica issue for pr %s: %v\n", url, err)
 					errs.Add(1)
 					return
 				}
+				now := time.Now().UTC()
+				if iss.ID != "" {
+					if err := store.SaveMulticaTicket(ctx, url, iss.ID, iss.Identifier, iss.Status, "", now); err != nil {
+						fmt.Printf("warning: failed to cache multica ticket for %s: %v\n", url, err)
+					}
+				}
 				if err := store.RecordPREvent(ctx, PREvent{
 					RunID:       runID,
-					At:          time.Now().UTC(),
+					At:          now,
 					PRURL:       url,
 					Author:      pr.Author,
 					EventType:   "ticket_created",
@@ -513,14 +520,21 @@ func syncMulticaTickets(ctx context.Context, client GHClient, multica MulticaCli
 				wouldPromote.Add(1)
 				return
 			}
-			if err := multica.CreateIssue(ctx, repoName, prNumber, url); err != nil {
+			iss, err := multica.CreateIssue(ctx, repoName, prNumber, url)
+			if err != nil {
 				fmt.Printf("error promoting multica issue for pr %s: %v\n", url, err)
 				errs.Add(1)
 				return
 			}
+			now := time.Now().UTC()
+			if iss.ID != "" {
+				if err := store.SaveMulticaTicket(ctx, url, iss.ID, iss.Identifier, iss.Status, "", now); err != nil {
+					fmt.Printf("warning: failed to cache promoted multica ticket for %s: %v\n", url, err)
+				}
+			}
 			if err := store.RecordPREvent(ctx, PREvent{
 				RunID:       runID,
-				At:          time.Now().UTC(),
+				At:          now,
 				PRURL:       url,
 				Author:      pr.Author,
 				EventType:   "promoted",
