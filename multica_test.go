@@ -894,6 +894,7 @@ func TestComputeContributorPRSlots(t *testing.T) {
 		"https://github.com/kubescape/repo-a/pull/11": {URL: "https://github.com/kubescape/repo-a/pull/11", Author: "service-acct", AuthorIsBot: true, CreatedAt: base},
 		"https://github.com/kubescape/repo-a/pull/12": {URL: "https://github.com/kubescape/repo-a/pull/12", Author: "dependabot[bot]", CreatedAt: base},
 		"https://github.com/kubescape/repo-a/pull/13": {URL: "https://github.com/kubescape/repo-a/pull/13", Author: "", CreatedAt: base},
+		"https://github.com/kubescape/repo-a/pull/14": {URL: "https://github.com/kubescape/repo-a/pull/14", Author: "alice", CreatedAt: base.Add(-time.Hour), Labels: []Label{{Name: labelManualReview}}},
 	}
 
 	slots := computeContributorPRSlots(prs, myTeam)
@@ -920,6 +921,7 @@ func TestComputeContributorPRSlots(t *testing.T) {
 		"https://github.com/kubescape/repo-a/pull/11",
 		"https://github.com/kubescape/repo-a/pull/12",
 		"https://github.com/kubescape/repo-a/pull/13",
+		"https://github.com/kubescape/repo-a/pull/14",
 	} {
 		if _, ok := slots[excluded]; ok {
 			t.Errorf("expected %s to be excluded from contributor slots", excluded)

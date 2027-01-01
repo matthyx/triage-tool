@@ -246,7 +246,7 @@ type contributorPRSlot struct {
 }
 
 func isCappedContributor(pr PullRequestDetail, team []string) bool {
-	return pr.Author != "" && !slices.Contains(team, pr.Author) && !pr.AuthorIsBot && !isBotLogin(pr.Author)
+	return pr.Author != "" && !skipMulticaReview(pr, team) && !pr.AuthorIsBot && !isBotLogin(pr.Author)
 }
 
 func computeContributorPRSlots(allPRDetails map[string]PullRequestDetail, team []string) map[string]contributorPRSlot {

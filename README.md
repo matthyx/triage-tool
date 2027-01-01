@@ -122,10 +122,11 @@ evaluated for automated review, the tool first applies pre-Multica gates:
   `needs-rebase` label and still count toward their author's open PR total.
 - **Per-contributor open PR cap (5 org-wide):** For non-team, non-bot contributors (bots
   such as `dependabot[bot]` are exempt), all open PRs across the `kubescape` organization
-  are ordered oldest-first (by creation time, then URL). Only the oldest 5 open PRs are
-  eligible for automated Multica tickets. Newer PRs beyond slot 5 are still tracked on the
-  PR board, do not open a Multica ticket, and receive a one-time GitHub comment marked
-  with `<!-- triage-tool:pr-limit -->` explaining the cap and linking `#kubescape-dev`.
+  **except those labeled `manual-review`** (since they do not consume automated review
+  capacity) are ordered oldest-first (by creation time, then URL). Only the oldest 5 open
+  PRs are eligible for automated Multica tickets. Newer PRs beyond slot 5 are still tracked
+  on the PR board, do not open a Multica ticket, and receive a one-time GitHub comment
+  marked with `<!-- triage-tool:pr-limit -->` explaining the cap and linking `#kubescape-dev`.
 - **Automatic promotion:** When a previously held PR (marked with
   `<!-- triage-tool:pr-limit -->` in GitHub or durably recorded in SQLite) belongs to an
   author whose open PR count across `kubescape` has dropped to **5 or fewer**, the next run
