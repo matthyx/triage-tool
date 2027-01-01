@@ -211,11 +211,12 @@ func latestTeamReview(events []CommentEvent, team []string) (CommentEvent, bool)
 }
 
 type reReviewTrigger struct {
-	Reason           string    // "new-commit", "description-edited", "author-comment", or "new-commit+<activity>"
-	Key              string    // dedupe/idempotency key: headSHA or "<headSHA>@<RFC3339>"
-	HasNewCommit     bool      // true when headRefOid differs from latest team formal review commit
-	LastReviewCommit string    // latest team formal review's commit OID
+	Reason           string    // "new-commit", "description-edited", "author-comment", or combinations with "+ci-green"
+	Key              string    // dedupe/idempotency key: headSHA, "<headSHA>@<RFC3339>", or with ":ci-green"
+	HasNewCommit     bool      // true when headRefOid differs from latest team formal review commit (or new commit after comment)
+	LastReviewCommit string    // latest team formal review's commit OID ("" for comment-only baseline)
 	ActivityAt       time.Time // non-zero when a non-code author update occurred after last team activity
+	CIGreen          bool      // true when upgraded for a CI-green follow-up after a non-green re-review
 }
 
 // latestTeamActivityAt returns the newest timestamp across all non-bot reviews
@@ -282,39 +283,56 @@ This PR will be picked up for review automatically once your open PRs across `+"
 		prLimitCommentMarker, openCount, limit, limit)
 }
 
-// needsReReview reports whether pr has new commits or post-review author
-// updates (description edits or comments after a non-approved team review).
-func needsReReview(pr PullRequestDetail, team []string) (reReviewTrigger, bool) {
-	if skipMulticaReview(pr, team) || pr.Mergeable == mergeableConflicting || pr.HeadRefOid == "" {
-		return reReviewTrigger{}, false
-	}
-	lastRev, found := latestTeamReview(pr.Conversation, team)
-	if !found {
-		return reReviewTrigger{}, false
-	}
-
-	hasNewCommit := lastRev.CommitOID != pr.HeadRefOid
-
+func latestAuthorActivityAfter(pr PullRequestDetail, since time.Time) (time.Time, string) {
 	var activityAt time.Time
 	var activityReason string
-	if lastRev.State != reviewApproved {
-		since := lastRev.At
-		if teamAt := latestTeamActivityAt(pr.Conversation, team); teamAt.After(since) {
-			since = teamAt
+	if !pr.LastAuthorBodyEditAt.IsZero() && pr.LastAuthorBodyEditAt.After(since) {
+		activityAt = pr.LastAuthorBodyEditAt
+		activityReason = "description-edited"
+	}
+	for _, e := range pr.Conversation {
+		if e.IsBot || isBotLogin(e.Login) || pr.Author == "" || e.Login != pr.Author || !e.At.After(since) {
+			continue
 		}
-		if !pr.LastAuthorBodyEditAt.IsZero() && pr.LastAuthorBodyEditAt.After(since) {
-			activityAt = pr.LastAuthorBodyEditAt
-			activityReason = "description-edited"
+		if activityReason == "" || !e.At.Before(activityAt) {
+			activityAt = e.At
+			activityReason = "author-comment"
 		}
-		for _, e := range pr.Conversation {
-			if e.IsBot || isBotLogin(e.Login) || pr.Author == "" || e.Login != pr.Author || !e.At.After(since) {
-				continue
+	}
+	return activityAt, activityReason
+}
+
+// needsReReview reports whether pr has new commits or post-review author
+// updates (description edits or comments after a non-approved team review).
+// When no formal team review exists yet, it falls back to non-bot team
+// comments (which excludes pr-limit comments).
+func needsReReview(pr PullRequestDetail, team []string) (reReviewTrigger, bool) {
+	if skipMulticaReview(pr, team) || isConflicting(pr) || pr.HeadRefOid == "" {
+		return reReviewTrigger{}, false
+	}
+
+	var hasNewCommit bool
+	var lastReviewCommit string
+	var activityAt time.Time
+	var activityReason string
+
+	if lastRev, found := latestTeamReview(pr.Conversation, team); found {
+		hasNewCommit = lastRev.CommitOID != pr.HeadRefOid
+		lastReviewCommit = lastRev.CommitOID
+		if lastRev.State != reviewApproved {
+			since := lastRev.At
+			if teamAt := latestTeamActivityAt(pr.Conversation, team); teamAt.After(since) {
+				since = teamAt
 			}
-			if activityReason == "" || !e.At.Before(activityAt) {
-				activityAt = e.At
-				activityReason = "author-comment"
-			}
+			activityAt, activityReason = latestAuthorActivityAfter(pr, since)
 		}
+	} else {
+		teamAt := latestTeamActivityAt(pr.Conversation, team)
+		if teamAt.IsZero() {
+			return reReviewTrigger{}, false
+		}
+		hasNewCommit = !pr.LastCommitAt.IsZero() && pr.LastCommitAt.After(teamAt)
+		activityAt, activityReason = latestAuthorActivityAfter(pr, teamAt)
 	}
 
 	if !hasNewCommit && activityReason == "" {
@@ -338,9 +356,41 @@ func needsReReview(pr PullRequestDetail, team []string) (reReviewTrigger, bool) 
 		Reason:           reason,
 		Key:              key,
 		HasNewCommit:     hasNewCommit,
-		LastReviewCommit: lastRev.CommitOID,
+		LastReviewCommit: lastReviewCommit,
 		ActivityAt:       activityAt,
 	}, true
+}
+
+// upgradeTriggerForCIGreen upgrades trigger to a ":ci-green" follow-up when
+// CI transitioned to SUCCESS after a previous re-review ran during non-green
+// (PENDING/EXPECTED/NONE) CI and no formal team review was posted on HeadRefOid.
+// It also preserves the upgraded key once the ":ci-green" ping has been sent.
+func upgradeTriggerForCIGreen(pr PullRequestDetail, stored StoredPRState, trigger reReviewTrigger, team []string) reReviewTrigger {
+	if pr.CIState != "SUCCESS" || pr.ReviewDecision == reviewApproved {
+		return trigger
+	}
+	ciGreenKey := trigger.Key + ":ci-green"
+	if stored.LastReReviewKey == ciGreenKey {
+		trigger.Key = ciGreenKey
+		trigger.Reason += "+ci-green"
+		trigger.CIGreen = true
+		return trigger
+	}
+	if stored.LastReReviewKey != trigger.Key {
+		return trigger
+	}
+	switch stored.LastReReviewCIState {
+	case "PENDING", "EXPECTED", "NONE":
+	default:
+		return trigger
+	}
+	if lastRev, found := latestTeamReview(pr.Conversation, team); found && lastRev.CommitOID == pr.HeadRefOid {
+		return trigger
+	}
+	trigger.Key = ciGreenKey
+	trigger.Reason += "+ci-green"
+	trigger.CIGreen = true
+	return trigger
 }
 
 // selectMatchingMulticaIssue picks the best non-cancelled ticket whose title
@@ -422,7 +472,19 @@ func agentCommentAfter(comments []multicaComment, since time.Time) bool {
 	return false
 }
 
-func agentAlreadyChecked(comments []multicaComment, headSHA string, trigger reReviewTrigger) bool {
+func agentAlreadyChecked(comments []multicaComment, headSHA string, trigger reReviewTrigger, minAgentAt time.Time) bool {
+	if trigger.CIGreen {
+		if minAgentAt.IsZero() {
+			return false
+		}
+		if trigger.HasNewCommit && !agentCommentMentionsSHA(comments, headSHA) {
+			return false
+		}
+		if !trigger.ActivityAt.IsZero() && !agentCommentAfter(comments, trigger.ActivityAt) {
+			return false
+		}
+		return agentCommentAfter(comments, minAgentAt)
+	}
 	if !trigger.HasNewCommit && trigger.ActivityAt.IsZero() {
 		return false
 	}

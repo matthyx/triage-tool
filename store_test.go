@@ -47,6 +47,14 @@ func TestSQLiteStore_SyncOpenPRsAndDurability(t *testing.T) {
 		t.Fatalf("SaveMulticaTicket(preserve) error = %v", err)
 	}
 
+	if err := store.SaveReReviewOutcome(ctx, u2, "bbb2222", "PENDING", t0.Add(2*time.Minute)); err != nil {
+		t.Fatalf("SaveReReviewOutcome() error = %v", err)
+	}
+	// Passing empty ciState must preserve existing LastReReviewCIState.
+	if err := store.SaveReReviewOutcome(ctx, u2, "bbb2222-done", "", t0.Add(3*time.Minute)); err != nil {
+		t.Fatalf("SaveReReviewOutcome(preserve) error = %v", err)
+	}
+
 	// Run 2: u1 disappears (closed), u2 stays open with HasPRLimitComment=false on u1 if reopened later.
 	run2, err := store.StartRun(ctx, t1)
 	if err != nil {
@@ -58,7 +66,8 @@ func TestSQLiteStore_SyncOpenPRsAndDurability(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncOpenPRs(2) error = %v", err)
 	}
-	if states[u2].MulticaIssueID != "iss-2" || states[u2].MulticaStatus != "done" || states[u2].LastReReviewKey != "bbb2222" {
+	if states[u2].MulticaIssueID != "iss-2" || states[u2].MulticaStatus != "done" || states[u2].LastReReviewKey != "bbb2222" ||
+		states[u2].LastReReviewCompletedKey != "bbb2222-done" || states[u2].LastReReviewCIState != "PENDING" {
 		t.Errorf("expected preserved Multica fields on u2, got %+v", states[u2])
 	}
 	if !states[u2].FirstSeenAt.Equal(t0) {
@@ -103,7 +112,8 @@ func TestSQLiteStore_SyncOpenPRsAndDurability(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncOpenPRs(4) error = %v", err)
 	}
-	if states[u2].MulticaIssueID != "" || states[u2].LastReReviewKey != "" {
+	if states[u2].MulticaIssueID != "" || states[u2].LastReReviewKey != "" ||
+		states[u2].LastReReviewCompletedKey != "" || states[u2].LastReReviewCIState != "" {
 		t.Errorf("expected cleared Multica fields on u2, got %+v", states[u2])
 	}
 }
@@ -234,5 +244,72 @@ func TestSQLiteStore_QueryStats(t *testing.T) {
 	if len(rep.TopContributors) != 2 || rep.TopContributors[0].Author != "alice" || rep.TopContributors[0].Delta != 0 ||
 		rep.TopContributors[1].Author != "bob" || rep.TopContributors[1].Delta != -2 {
 		t.Errorf("TopContributors = %+v, want alice(0) and bob(-2)", rep.TopContributors)
+	}
+}
+
+func TestSQLiteStore_LegacyMigration(t *testing.T) {
+	ctx := t.Context()
+	dbPath := t.TempDir() + "/legacy.db"
+
+	legacy, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenStore(seed) error = %v", err)
+	}
+	// Recreate pr_state without the two newly introduced columns to simulate an existing DB.
+	if _, err := legacy.db.Exec(`
+DROP TABLE pr_state;
+CREATE TABLE pr_state (
+	pr_url                TEXT PRIMARY KEY,
+	repo                  TEXT NOT NULL,
+	number                INTEGER NOT NULL,
+	author                TEXT NOT NULL,
+	created_at            TEXT NOT NULL,
+	first_seen_at         TEXT NOT NULL,
+	last_seen_at          TEXT NOT NULL,
+	closed_at             TEXT,
+	is_draft              INTEGER NOT NULL,
+	mergeable             TEXT NOT NULL,
+	head_sha              TEXT NOT NULL,
+	review_decision       TEXT NOT NULL,
+	pr_limit_commented_at TEXT,
+	multica_issue_id      TEXT,
+	multica_identifier    TEXT,
+	multica_status        TEXT,
+	last_rereview_key     TEXT,
+	multica_synced_at     TEXT
+);
+INSERT INTO pr_state (
+	pr_url, repo, number, author, created_at, first_seen_at, last_seen_at,
+	is_draft, mergeable, head_sha, review_decision, last_rereview_key
+) VALUES (
+	'https://github.com/kubescape/repo1/pull/42', 'kubescape/repo1', 42, 'alice',
+	'2026-12-20T10:00:00Z', '2026-12-20T10:00:00Z', '2026-12-20T10:00:00Z',
+	0, 'MERGEABLE', 'abc1234', 'CHANGES_REQUESTED', 'abc1234'
+);`); err != nil {
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	_ = legacy.Close()
+
+	// Reopening runs ensurePRStateColumns idempotently.
+	migrated, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenStore(migrate) error = %v", err)
+	}
+	defer func() { _ = migrated.Close() }()
+
+	u := "https://github.com/kubescape/repo1/pull/42"
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	runID, _ := migrated.StartRun(ctx, now)
+	states, err := migrated.SyncOpenPRs(ctx, runID, now, map[string]PullRequestDetail{
+		u: {URL: u, Repository: "kubescape/repo1", Author: "alice", CreatedAt: now, HeadRefOid: "abc1234", ReviewDecision: reviewChangesRequested},
+	})
+	if err != nil {
+		t.Fatalf("SyncOpenPRs(migrated) error = %v", err)
+	}
+	if states[u].LastReReviewKey != "abc1234" || states[u].LastReReviewCompletedKey != "" || states[u].LastReReviewCIState != "" {
+		t.Errorf("unexpected migrated state: %+v", states[u])
+	}
+	if err := migrated.SaveReReviewOutcome(ctx, u, "abc1234", "NONE", now); err != nil {
+		t.Fatalf("SaveReReviewOutcome(migrated) error = %v", err)
 	}
 }

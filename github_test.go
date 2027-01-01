@@ -689,7 +689,8 @@ func TestRealGHClient_GetIssuesAndPulls(t *testing.T) {
 		}
 		wantConv := []CommentEvent{
 			{Login: "coderabbitai", IsBot: true, At: time.Date(2026, 12, 14, 9, 15, 0, 0, time.UTC), State: "COMMENTED", CommitOID: "botrevsha123"},
-			{Login: "alice", IsBot: false, At: time.Date(2026, 12, 14, 9, 30, 0, 0, time.UTC)},
+			// Contains prLimitCommentMarker, so it is treated as automated even though author is a User.
+			{Login: "alice", IsBot: true, At: time.Date(2026, 12, 14, 9, 30, 0, 0, time.UTC)},
 			{Login: "matthyx", IsBot: false, At: time.Date(2026, 12, 14, 9, 45, 0, 0, time.UTC), State: "CHANGES_REQUESTED", CommitOID: ""},
 		}
 		if !slices.Equal(p0.Conversation, wantConv) {

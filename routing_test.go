@@ -336,3 +336,258 @@ func TestRouteTargetMonotonicity(t *testing.T) {
 		t.Errorf("expected 288 enumerated cases, walked %d", cases)
 	}
 }
+
+func TestIsConflicting(t *testing.T) {
+	tests := []struct {
+		name string
+		pr   PullRequestDetail
+		want bool
+	}{
+		{name: "explicit CONFLICTING", pr: PullRequestDetail{Mergeable: mergeableConflicting}, want: true},
+		{name: "UNKNOWN with needs-rebase label", pr: PullRequestDetail{Mergeable: "UNKNOWN", Labels: []Label{{Name: labelNeedsRebase}}}, want: true},
+		{name: "empty mergeable with needs-rebase label", pr: PullRequestDetail{Labels: []Label{{Name: labelNeedsRebase}}}, want: true},
+		{name: "MERGEABLE clears stale needs-rebase label", pr: PullRequestDetail{Mergeable: mergeableMergeable, Labels: []Label{{Name: labelNeedsRebase}}}, want: false},
+		{name: "UNKNOWN without label", pr: PullRequestDetail{Mergeable: "UNKNOWN"}, want: false},
+		{name: "empty without label", pr: PullRequestDetail{}, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isConflicting(tc.pr); got != tc.want {
+				t.Errorf("isConflicting() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsApprovedAtHead(t *testing.T) {
+	base := signalBase
+	shaA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	shaB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	tests := []struct {
+		name string
+		pr   PullRequestDetail
+		want bool
+	}{
+		{
+			name: "team approved at current head",
+			pr: PullRequestDetail{
+				ReviewDecision: reviewApproved,
+				HeadRefOid:     shaA,
+				Conversation:   []CommentEvent{{Login: "matthyx", At: base, State: reviewApproved, CommitOID: shaA}},
+			},
+			want: true,
+		},
+		{
+			name: "new commit pushed after team approval",
+			pr: PullRequestDetail{
+				ReviewDecision: reviewApproved,
+				HeadRefOid:     shaB,
+				Conversation:   []CommentEvent{{Login: "matthyx", At: base, State: reviewApproved, CommitOID: shaA}},
+			},
+			want: false,
+		},
+		{
+			name: "GCd review commit OID with non-empty HeadRefOid",
+			pr: PullRequestDetail{
+				ReviewDecision: reviewApproved,
+				HeadRefOid:     shaA,
+				Conversation:   []CommentEvent{{Login: "matthyx", At: base, State: reviewApproved, CommitOID: ""}},
+			},
+			want: false,
+		},
+		{
+			name: "non-team approval does not count",
+			pr: PullRequestDetail{
+				ReviewDecision: reviewApproved,
+				HeadRefOid:     shaA,
+				Conversation:   []CommentEvent{{Login: "external", At: base, State: reviewApproved, CommitOID: shaA}},
+			},
+			want: false,
+		},
+		{
+			name: "empty HeadRefOid falls back to decision and review state",
+			pr: PullRequestDetail{
+				ReviewDecision: reviewApproved,
+				Conversation:   []CommentEvent{{Login: "entlein", At: base, State: reviewApproved}},
+			},
+			want: true,
+		},
+		{
+			name: "later non-approved team review supersedes older approval",
+			pr: PullRequestDetail{
+				ReviewDecision: reviewApproved,
+				HeadRefOid:     shaA,
+				Conversation: []CommentEvent{
+					{Login: "matthyx", At: base, State: reviewApproved, CommitOID: shaA},
+					{Login: "entlein", At: base.Add(time.Hour), State: reviewChangesRequested, CommitOID: shaA},
+				},
+			},
+			want: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isApprovedAtHead(tc.pr, myTeam); got != tc.want {
+				t.Errorf("isApprovedAtHead() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsPRHeldByLimit(t *testing.T) {
+	base := signalBase
+	tests := []struct {
+		name   string
+		pr     PullRequestDetail
+		stored StoredPRState
+		slot   contributorPRSlot
+		capped bool
+		want   bool
+	}{
+		{
+			name:   "held via GitHub marker over cap",
+			pr:     PullRequestDetail{Author: "alice", HasPRLimitComment: true},
+			slot:   contributorPRSlot{Rank: 5, Total: 6},
+			capped: true,
+			want:   true,
+		},
+		{
+			name:   "held via durable store over cap",
+			pr:     PullRequestDetail{Author: "alice"},
+			stored: StoredPRState{PRLimitCommentedAt: base},
+			slot:   contributorPRSlot{Rank: 2, Total: 7},
+			capped: true,
+			want:   true,
+		},
+		{
+			name:   "not held once author total drops to 5",
+			pr:     PullRequestDetail{Author: "alice", HasPRLimitComment: true},
+			slot:   contributorPRSlot{Rank: 4, Total: 5},
+			capped: true,
+			want:   false,
+		},
+		{
+			name:   "not held if formal team review exists",
+			pr:     PullRequestDetail{Author: "alice", HasPRLimitComment: true, Conversation: []CommentEvent{cr(base, "matthyx")}},
+			slot:   contributorPRSlot{Rank: 5, Total: 6},
+			capped: true,
+			want:   false,
+		},
+		{
+			name:   "not held if not capped",
+			pr:     PullRequestDetail{Author: "dependabot[bot]", HasPRLimitComment: true},
+			slot:   contributorPRSlot{Rank: 5, Total: 6},
+			capped: false,
+			want:   false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isPRHeldByLimit(tc.pr, tc.stored, tc.slot, tc.capped, myTeam); got != tc.want {
+				t.Errorf("isPRHeldByLimit() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRouteTargetWithContext(t *testing.T) {
+	base := signalBase
+	shaA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	shaB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	needsReviewerConv := []CommentEvent{at(base, "matthyx"), at(base.Add(time.Hour), "author")}
+	waitingConv := []CommentEvent{cr(base, "matthyx"), at(base.Add(time.Hour), "author"), at(base.Add(2*time.Hour), "matthyx")}
+	crAddressedConv := []CommentEvent{cr(base, "matthyx"), at(base.Add(time.Hour), "author")}
+	approvedAtAConv := []CommentEvent{
+		{Login: "matthyx", At: base, State: reviewApproved, CommitOID: shaA},
+		at(base.Add(time.Hour), "author"),
+	}
+
+	tests := []struct {
+		name       string
+		pr         PullRequestDetail
+		rc         routeContext
+		wantTarget string
+		wantReason string
+	}{
+		{
+			name:       "cap-held PR with no conversation routes to Waiting on Author",
+			pr:         PullRequestDetail{Author: "alice"},
+			rc:         routeContext{PRLimitHeld: true},
+			wantTarget: statusWaitingOnAuthor, wantReason: reasonPRLimitHeld,
+		},
+		{
+			name:       "needs-rebase label with UNKNOWN mergeable routes to Waiting on Author",
+			pr:         PullRequestDetail{Author: "author", Mergeable: "UNKNOWN", Labels: []Label{{Name: labelNeedsRebase}}, Conversation: needsReviewerConv},
+			wantTarget: statusWaitingOnAuthor, wantReason: reasonMergeConflict,
+		},
+		{
+			name: "completed silent re-review with CHANGES_REQUESTED routes to Waiting on Author",
+			pr: PullRequestDetail{
+				Author: "author", ReviewDecision: reviewChangesRequested, CIState: "SUCCESS",
+				Conversation: crAddressedConv,
+			},
+			rc:         routeContext{ReReviewCompleted: true},
+			wantTarget: statusWaitingOnAuthor, wantReason: reasonReReviewedBlocked,
+		},
+		{
+			name: "completed silent re-review suppressed when CI is PENDING",
+			pr: PullRequestDetail{
+				Author: "author", ReviewDecision: reviewChangesRequested, CIState: "PENDING",
+				Conversation: crAddressedConv,
+			},
+			rc:         routeContext{ReReviewCompleted: true},
+			wantTarget: statusNeedsReviewer, wantReason: reasonLastCommenter,
+		},
+		{
+			name: "completed silent re-review suppressed when CI is EXPECTED",
+			pr: PullRequestDetail{
+				Author: "author", ReviewDecision: reviewChangesRequested, CIState: "EXPECTED",
+				Conversation: crAddressedConv,
+			},
+			rc:         routeContext{ReReviewCompleted: true},
+			wantTarget: statusNeedsReviewer, wantReason: reasonLastCommenter,
+		},
+		{
+			name: "completed re-review does not clobber Waiting on Author last-commenter reason",
+			pr: PullRequestDetail{
+				Author: "author", ReviewDecision: reviewChangesRequested, CIState: "SUCCESS",
+				Conversation: waitingConv,
+			},
+			rc:         routeContext{ReReviewCompleted: true},
+			wantTarget: statusWaitingOnAuthor, wantReason: reasonLastCommenter,
+		},
+		{
+			name: "approved at current head with later author comment routes to Waiting on Author",
+			pr: PullRequestDetail{
+				Author: "author", ReviewDecision: reviewApproved, HeadRefOid: shaA,
+				Conversation: approvedAtAConv,
+			},
+			wantTarget: statusWaitingOnAuthor, wantReason: reasonApproved,
+		},
+		{
+			name: "approved on older commit with new head routes to Needs Reviewer",
+			pr: PullRequestDetail{
+				Author: "author", ReviewDecision: reviewApproved, HeadRefOid: shaB,
+				Conversation: approvedAtAConv,
+			},
+			wantTarget: statusNeedsReviewer, wantReason: reasonLastCommenter,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotTarget, gotReason := routeTargetWithContext(tc.pr, myTeam, tc.rc)
+			if gotTarget != tc.wantTarget || gotReason != tc.wantReason {
+				t.Errorf("routeTargetWithContext() = (%q, %q), want (%q, %q)", gotTarget, gotReason, tc.wantTarget, tc.wantReason)
+			}
+			// Guard invariant: no context signal may ever introduce Needs Reviewer.
+			baseTarget := classifyReviewStatus(tc.pr.Conversation, myTeam)
+			if gotTarget == statusNeedsReviewer && baseTarget != statusNeedsReviewer {
+				t.Errorf("routeTargetWithContext() introduced %q when classifier said %q", gotTarget, baseTarget)
+			}
+			if gotTarget != "" && gotTarget != baseTarget && gotTarget != statusWaitingOnAuthor {
+				t.Errorf("routeTargetWithContext() redirected %q -> %q (must only redirect toward Waiting on Author)", baseTarget, gotTarget)
+			}
+		})
+	}
+}

@@ -963,10 +963,11 @@ func TestTriggerReReviews(t *testing.T) {
 		wantAdded := map[string]string{
 			"iss-1":  "triage-rereview-" + newSHA1,
 			"iss-2":  "triage-rereview-" + newSHA2,
+			"iss-6":  "triage-rereview-" + newSHA6,
 			"iss-14": "triage-rereview-" + bodyEditKey,
 			"iss-16": "triage-rereview-" + combinedKey,
 		}
-		if len(added) != len(wantAdded) || added["iss-1"] != wantAdded["iss-1"] || added["iss-2"] != wantAdded["iss-2"] || added["iss-14"] != wantAdded["iss-14"] || added["iss-16"] != wantAdded["iss-16"] {
+		if len(added) != len(wantAdded) || added["iss-1"] != wantAdded["iss-1"] || added["iss-2"] != wantAdded["iss-2"] || added["iss-6"] != wantAdded["iss-6"] || added["iss-14"] != wantAdded["iss-14"] || added["iss-16"] != wantAdded["iss-16"] {
 			t.Errorf("added comments = %+v, want %+v", added, wantAdded)
 		}
 
@@ -974,19 +975,21 @@ func TestTriggerReReviews(t *testing.T) {
 			"iss-1":  newSHA1,
 			"iss-2":  newSHA2,
 			"iss-5":  newSHA5, // backfilled
+			"iss-6":  newSHA6, // idle in_progress is now eligible
 			"iss-14": bodyEditKey,
 			"iss-15": commentCheckedKey, // backfilled
 			"iss-16": combinedKey,
 		}
-		if len(metas) != len(wantMetas) || metas["iss-1"] != wantMetas["iss-1"] || metas["iss-2"] != wantMetas["iss-2"] || metas["iss-5"] != wantMetas["iss-5"] || metas["iss-14"] != wantMetas["iss-14"] || metas["iss-15"] != wantMetas["iss-15"] || metas["iss-16"] != wantMetas["iss-16"] {
+		if len(metas) != len(wantMetas) || metas["iss-1"] != wantMetas["iss-1"] || metas["iss-2"] != wantMetas["iss-2"] || metas["iss-5"] != wantMetas["iss-5"] || metas["iss-6"] != wantMetas["iss-6"] || metas["iss-14"] != wantMetas["iss-14"] || metas["iss-15"] != wantMetas["iss-15"] || metas["iss-16"] != wantMetas["iss-16"] {
 			t.Errorf("metadata writes = %+v, want %+v", metas, wantMetas)
 		}
 
-		if slices.Contains(checkedRuns, "iss-3") || slices.Contains(checkedComments, "iss-3") {
-			t.Errorf("iss-3 with matching metadata must skip runs/comments checks, got runs=%v comments=%v", checkedRuns, checkedComments)
+		// Without stored LastReReviewCompletedKey, iss-3 checks runs/comments to confirm completion.
+		if !slices.Contains(checkedRuns, "iss-3") || !slices.Contains(checkedComments, "iss-3") {
+			t.Errorf("iss-3 without stored completion must check runs/comments, got runs=%v comments=%v", checkedRuns, checkedComments)
 		}
 
-		wantSummary := "rereview: 12 candidates, 4 commented, 3 already-requested, 1 active-run, 1 no-ticket, 3 skipped-status, 0 errors"
+		wantSummary := "rereview: 12 candidates, 5 commented, 3 already-requested, 1 active-run, 1 no-ticket, 2 skipped-status, 0 errors"
 		if !strings.Contains(out, wantSummary) {
 			t.Errorf("expected summary %q in output:\n%s", wantSummary, out)
 		}
@@ -996,11 +999,28 @@ func TestTriggerReReviews(t *testing.T) {
 		if !strings.Contains(out, `commented "check again" on multica issue KUB-2 for pr `+prURL(2)) {
 			t.Errorf("expected log for done ticket KUB-2, got:\n%s", out)
 		}
+		if !strings.Contains(out, `commented "check again" on multica issue KUB-6 for pr `+prURL(6)) {
+			t.Errorf("expected log for idle in_progress ticket KUB-6, got:\n%s", out)
+		}
 		if !strings.Contains(out, `commented "check again" on multica issue KUB-14 for pr `+prURL(14)) {
 			t.Errorf("expected log for description-edited PR KUB-14, got:\n%s", out)
 		}
 		if !strings.Contains(out, `commented "check again" on multica issue KUB-16 for pr `+prURL(16)) {
 			t.Errorf("expected log for combined PR KUB-16, got:\n%s", out)
+		}
+
+		// Fast path: when stored LastReReviewCompletedKey matches trigger.Key, iss-3 skips Multica completely.
+		checkedRuns = nil
+		checkedComments = nil
+		storedCompleted := map[string]StoredPRState{
+			prURL(3): {PRURL: prURL(3), LastReReviewCompletedKey: newSHA3},
+		}
+		_, _, completed := triggerReReviews(t.Context(), mc, nil, 0, storedCompleted, allPRs, prItems, newlyAdded)
+		if slices.Contains(checkedRuns, "iss-3") || slices.Contains(checkedComments, "iss-3") {
+			t.Errorf("iss-3 with matching LastReReviewCompletedKey must skip runs/comments, got runs=%v comments=%v", checkedRuns, checkedComments)
+		}
+		if completed[prURL(3)] != newSHA3 {
+			t.Errorf("expected completed[%s]=%s, got %+v", prURL(3), newSHA3, completed)
 		}
 	})
 
@@ -1022,7 +1042,7 @@ func TestTriggerReReviews(t *testing.T) {
 		if writes != 0 {
 			t.Errorf("expected 0 writes in dry run, got %d", writes)
 		}
-		wantSummary := "rereview: 12 candidates, 4 would-comment, 3 already-requested, 1 active-run, 1 no-ticket, 3 skipped-status, 0 errors"
+		wantSummary := "rereview: 12 candidates, 5 would-comment, 3 already-requested, 1 active-run, 1 no-ticket, 2 skipped-status, 0 errors"
 		if !strings.Contains(out, wantSummary) {
 			t.Errorf("expected dry-run summary %q in output:\n%s", wantSummary, out)
 		}
@@ -1537,6 +1557,7 @@ func TestRunWithStore_EndToEndAndCaching(t *testing.T) {
 	var boardItems []ProjectItem
 	var searchCalls, getCalls, addCommentCalls, createCalls, ghCommentCalls atomic.Int64
 	var mu sync.Mutex
+	commentsByIssue := map[string][]multicaComment{}
 	knownTickets := map[string]multicaIssue{
 		"repo1 100": {ID: "iss-100", Identifier: "KUB-100", Title: "repo1 100", Status: "in_review", Metadata: map[string]any{}},
 	}
@@ -1599,6 +1620,11 @@ func TestRunWithStore_EndToEndAndCaching(t *testing.T) {
 			}
 			return multicaIssue{}, nil
 		},
+		ListCommentsFunc: func(ctx context.Context, issueID string) ([]multicaComment, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(commentsByIssue[issueID]), nil
+		},
 		AddCommentFunc: func(ctx context.Context, issueID, content, key string) error {
 			addCommentCalls.Add(1)
 			return nil
@@ -1636,9 +1662,12 @@ func TestRunWithStore_EndToEndAndCaching(t *testing.T) {
 		t.Fatalf("run 1 counts: create=%d ghComment=%d rereview=%d, want 5/1/1", createCalls.Load(), ghCommentCalls.Load(), addCommentCalls.Load())
 	}
 
-	// Run 2: all 6 alice PRs now tracked; nothing changed -> 0 multica calls and 0 duplicate comments.
+	// Run 2: all 6 alice PRs now tracked; PR 100 gets an agent completion comment -> confirms completion once (get=1).
 	for i := 1; i <= 6; i++ {
 		boardItems = append(boardItems, ProjectItem{ID: fmt.Sprintf("item-%d", i), URL: makeAlicePR(i).URL})
+	}
+	commentsByIssue["iss-100"] = []multicaComment{
+		{AuthorType: "agent", Content: "Rechecked at " + newSHA1, CreatedAt: time.Now().UTC()},
 	}
 	searchCalls.Store(0)
 	getCalls.Store(0)
@@ -1647,8 +1676,17 @@ func TestRunWithStore_EndToEndAndCaching(t *testing.T) {
 	ghCommentCalls.Store(0)
 
 	captureOutput(t, func() { RunWithStore(t.Context(), gh, mc, store) })
+	if searchCalls.Load() != 0 || getCalls.Load() != 1 || addCommentCalls.Load() != 0 || createCalls.Load() != 0 || ghCommentCalls.Load() != 0 {
+		t.Fatalf("run 2 expected completion check only (get=1), got search=%d get=%d rereview=%d create=%d ghComment=%d",
+			searchCalls.Load(), getCalls.Load(), addCommentCalls.Load(), createCalls.Load(), ghCommentCalls.Load())
+	}
+
+	// Run 2b: now that completion is cached, zero Multica calls are made.
+	searchCalls.Store(0)
+	getCalls.Store(0)
+	captureOutput(t, func() { RunWithStore(t.Context(), gh, mc, store) })
 	if searchCalls.Load() != 0 || getCalls.Load() != 0 || addCommentCalls.Load() != 0 || createCalls.Load() != 0 || ghCommentCalls.Load() != 0 {
-		t.Fatalf("run 2 expected zero calls from cache, got search=%d get=%d rereview=%d create=%d ghComment=%d",
+		t.Fatalf("run 2b expected zero calls from cache, got search=%d get=%d rereview=%d create=%d ghComment=%d",
 			searchCalls.Load(), getCalls.Load(), addCommentCalls.Load(), createCalls.Load(), ghCommentCalls.Load())
 	}
 
@@ -1683,7 +1721,245 @@ func TestRunWithStore_EndToEndAndCaching(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryStats() error = %v", err)
 	}
-	if rep.RunCount != 3 || rep.TicketsCreated != 5 || rep.TicketsPromoted != 1 || rep.LimitComments != 1 || rep.ReReviewsSent != 3 || rep.PromotedAfterLimit != 1 {
+	if rep.RunCount != 4 || rep.TicketsCreated != 5 || rep.TicketsPromoted != 1 || rep.LimitComments != 1 || rep.ReReviewsSent != 3 || rep.PromotedAfterLimit != 1 {
 		t.Errorf("unexpected end-to-end stats: %+v", rep)
+	}
+}
+
+func TestRunWithStore_NewRoutingAndReReviewRules(t *testing.T) {
+	t.Setenv(multicaDryRunEnv, "")
+	t.Setenv(multicaReReviewDryRunEnv, "")
+
+	store, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenStore() error = %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	base := signalBase
+	oldSHA := "aaaaaaa111111111111111111111111111111111"
+	headSHA := "bbbbbbb222222222222222222222222222222222"
+
+	// PR 1: silent re-review + pending CI -> green CI follow-up.
+	silentURL := prURL(1)
+	// PR 2: comment-only team activity followed by author reply.
+	commentOnlyURL := prURL(2)
+	// PR 3: needs-rebase + UNKNOWN mergeable.
+	conflictLabelURL := prURL(3)
+	// PR 4: APPROVED at current head with later author comment.
+	approvedURL := prURL(4)
+	// PRs 10..15: alice has 6 open PRs; PR 15 is held with pr-limit comment and author replied.
+	alicePRs := make([]PullRequestDetail, 0, 6)
+	for i := range 6 {
+		p := PullRequestDetail{
+			ID:        fmt.Sprintf("id-%d", 10+i),
+			URL:       prURL(10 + i),
+			Author:    "alice",
+			CreatedAt: base.Add(time.Duration(i) * time.Hour),
+		}
+		if i == 5 {
+			p.HasPRLimitComment = true
+			p.HeadRefOid = headSHA
+			p.Conversation = []CommentEvent{
+				botAt(base, "matthyx"), // pr-limit marker sets IsBot=true
+				at(base.Add(time.Hour), "alice"),
+			}
+		}
+		alicePRs = append(alicePRs, p)
+	}
+
+	var mu sync.Mutex
+	var updates []fieldUpdate
+	var sent []string
+	activeRuns := map[string]bool{}
+	commentsByIssue := map[string][]multicaComment{}
+	issues := map[string]multicaIssue{
+		"repo1 1": {ID: "iss-1", Identifier: "KUB-1", Title: "repo1 1", Status: "in_review", Metadata: map[string]any{}},
+		"repo1 2": {ID: "iss-2", Identifier: "KUB-2", Title: "repo1 2", Status: "blocked", Metadata: map[string]any{}},
+		"repo1 3": {ID: "iss-3", Identifier: "KUB-3", Title: "repo1 3", Status: "in_review", Metadata: map[string]any{}},
+	}
+
+	var currentPRs []PullRequestDetail
+	boardItems := []ProjectItem{
+		{ID: "item-1", URL: silentURL, StatusName: statusNeedsReviewer},
+		{ID: "item-2", URL: commentOnlyURL, StatusName: statusNeedsReviewer},
+		{ID: "item-3", URL: conflictLabelURL, StatusName: statusNeedsReviewer},
+		{ID: "item-4", URL: approvedURL, StatusName: statusNeedsReviewer},
+	}
+	for i := range 6 {
+		st := statusWaitingOnAuthor
+		if i == 5 {
+			st = statusNeedsReviewer
+		}
+		boardItems = append(boardItems, ProjectItem{ID: fmt.Sprintf("item-%d", 10+i), URL: prURL(10 + i), StatusName: st})
+	}
+
+	gh := &MockGHClient{
+		GetRepositoriesFunc: func(ctx context.Context, owner string, limit int) ([]string, error) {
+			return []string{"kubescape/repo1"}, nil
+		},
+		GetIssuesAndPullsFunc: func(ctx context.Context, repo string, limit int) ([]string, []PullRequestDetail, error) {
+			return nil, currentPRs, nil
+		},
+		GetProjectItemsWithStateFunc: func(ctx context.Context, owner, board string, limit int) ([]ProjectItem, error) {
+			if board == prTrackingBoard {
+				return boardItems, nil
+			}
+			return nil, nil
+		},
+		GetProjectIDFunc: func(ctx context.Context, owner, board string) (string, error) { return "project-" + board, nil },
+		GetContentIDFunc: func(ctx context.Context, url string) (string, error) { return url, nil },
+		AddProjectItemWithIDsFunc: func(ctx context.Context, projectID, contentID string) (string, error) {
+			return "item-" + contentID, nil
+		},
+		GetToArchiveFieldOptionFunc: func(ctx context.Context, owner, board string) (string, string, error) {
+			return "field-123", "option-archive", nil
+		},
+		GetSingleSelectOptionsFunc: func(ctx context.Context, owner, board string) (map[string]FieldOption, error) {
+			return statusOptions(), nil
+		},
+		UpdateProjectItemFieldFunc: func(ctx context.Context, projectID, itemID, fieldID, optionID string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			updates = append(updates, fieldUpdate{projectID, itemID, fieldID, optionID})
+			return nil
+		},
+	}
+
+	mc := &MockMulticaClient{
+		SearchIssuesFunc: func(ctx context.Context, query string) ([]multicaIssue, error) {
+			if iss, ok := issues[query]; ok {
+				iss.Metadata = map[string]any{}
+				return []multicaIssue{iss}, nil
+			}
+			return nil, nil
+		},
+		GetIssueFunc: func(ctx context.Context, issueID string) (multicaIssue, error) {
+			for _, iss := range issues {
+				if iss.ID == issueID {
+					return iss, nil
+				}
+			}
+			return multicaIssue{}, nil
+		},
+		HasActiveRunsFunc: func(ctx context.Context, issueID string) (bool, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return activeRuns[issueID], nil
+		},
+		ListCommentsFunc: func(ctx context.Context, issueID string) ([]multicaComment, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(commentsByIssue[issueID]), nil
+		},
+		AddCommentFunc: func(ctx context.Context, issueID, content, key string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			sent = append(sent, issueID+":"+key)
+			return nil
+		},
+	}
+
+	buildPRs := func(ciState string) []PullRequestDetail {
+		prs := []PullRequestDetail{
+			{
+				ID: "id-1", URL: silentURL, Author: "bob", HeadRefOid: headSHA,
+				ReviewDecision: reviewChangesRequested, CIState: ciState,
+				Conversation: []CommentEvent{
+					{Login: "matthyx", At: base, State: reviewChangesRequested, CommitOID: oldSHA},
+					at(base.Add(time.Hour), "bob"),
+				},
+			},
+			{
+				ID: "id-2", URL: commentOnlyURL, Author: "carol", HeadRefOid: headSHA,
+				Conversation: []CommentEvent{at(base, "matthyx"), at(base.Add(time.Hour), "carol")},
+			},
+			{
+				ID: "id-3", URL: conflictLabelURL, Author: "dave", HeadRefOid: headSHA,
+				Mergeable: "UNKNOWN", Labels: []Label{{Name: labelNeedsRebase}},
+				Conversation: []CommentEvent{
+					{Login: "matthyx", At: base, State: reviewChangesRequested, CommitOID: oldSHA},
+					at(base.Add(time.Hour), "dave"),
+				},
+			},
+			{
+				ID: "id-4", URL: approvedURL, Author: "eve", HeadRefOid: headSHA,
+				ReviewDecision: reviewApproved,
+				Conversation: []CommentEvent{
+					{Login: "matthyx", At: base, State: reviewApproved, CommitOID: headSHA},
+					at(base.Add(time.Hour), "eve"),
+				},
+			},
+		}
+		return append(prs, alicePRs...)
+	}
+
+	hasMove := func(itemID, optionID string) bool {
+		return slices.Contains(updates, fieldUpdate{"project-" + prTrackingBoard, itemID, "field-123", optionID})
+	}
+
+	// Run 1: CI is PENDING for PR 1.
+	// Expect: PR 1 & PR 2 receive "check again" (PR 3 skipped for needs-rebase, PR 15 skipped for pr-limit).
+	// Expect: PR 3 (merge-conflict), PR 4 (approved), PR 15 (pr-limit-held) move to Waiting on Author; PR 1 stays in Needs Reviewer.
+	currentPRs = buildPRs("PENDING")
+	captureOutput(t, func() { RunWithStore(t.Context(), gh, mc, store) })
+	if len(sent) != 2 || !slices.ContainsFunc(sent, func(s string) bool { return strings.HasPrefix(s, "iss-1:") }) ||
+		!slices.ContainsFunc(sent, func(s string) bool { return strings.HasPrefix(s, "iss-2:") }) {
+		t.Fatalf("run 1 sent = %v, want iss-1 and iss-2 only", sent)
+	}
+	if !hasMove("item-3", "option-waiting") || !hasMove("item-4", "option-waiting") || !hasMove("item-15", "option-waiting") {
+		t.Fatalf("run 1 expected moves for item-3, item-4, item-15, got %+v", updates)
+	}
+	if hasMove("item-1", "option-waiting") {
+		t.Fatalf("run 1 must not move item-1 before re-review completes: %+v", updates)
+	}
+
+	// Run 2: PR 1 still has an active run -> must stay in Needs Reviewer.
+	activeRuns["iss-1"] = true
+	updates = nil
+	sent = nil
+	captureOutput(t, func() { RunWithStore(t.Context(), gh, mc, store) })
+	if len(sent) != 0 || hasMove("item-1", "option-waiting") {
+		t.Fatalf("run 2 with active run must neither ping nor move item-1, sent=%v updates=%v", sent, updates)
+	}
+
+	// Run 3: PR 1 run finishes (still PENDING) with agent comment mentioning headSHA -> confirms completion,
+	// still suppressed from moving to Waiting on Author because CI is PENDING.
+	activeRuns["iss-1"] = false
+	commentsByIssue["iss-1"] = []multicaComment{
+		{AuthorType: "agent", Content: "Checked " + headSHA + ", waiting on CI", CreatedAt: time.Now().UTC()},
+	}
+	updates = nil
+	sent = nil
+	captureOutput(t, func() { RunWithStore(t.Context(), gh, mc, store) })
+	if len(sent) != 0 || hasMove("item-1", "option-waiting") {
+		t.Fatalf("run 3 while CI is PENDING must not re-ping or move item-1, sent=%v updates=%v", sent, updates)
+	}
+
+	// Run 4: CI turns SUCCESS for PR 1 -> upgrades to :ci-green and sends a second "check again".
+	currentPRs = buildPRs("SUCCESS")
+	updates = nil
+	sent = nil
+	captureOutput(t, func() { RunWithStore(t.Context(), gh, mc, store) })
+	if len(sent) != 1 || !strings.HasSuffix(sent[0], ":ci-green") {
+		t.Fatalf("run 4 expected single :ci-green re-review on iss-1, got %v", sent)
+	}
+	if hasMove("item-1", "option-waiting") {
+		t.Fatalf("run 4 must not move item-1 before :ci-green completes: %+v", updates)
+	}
+
+	// Run 5: agent finishes :ci-green check silently (CHANGES_REQUESTED remains) -> moves PR 1 to Waiting on Author.
+	// Wait briefly past MulticaSyncedAt stored at RFC3339 second precision by setting CreatedAt in the future.
+	commentsByIssue["iss-1"] = append(commentsByIssue["iss-1"], multicaComment{
+		AuthorType: "agent", Content: "Rechecked after CI green; blocker remains", CreatedAt: time.Now().UTC().Add(time.Minute),
+	})
+	updates = nil
+	sent = nil
+	captureOutput(t, func() { RunWithStore(t.Context(), gh, mc, store) })
+	if len(sent) != 0 {
+		t.Fatalf("run 5 expected no re-reviews, got %v", sent)
+	}
+	if !hasMove("item-1", "option-waiting") {
+		t.Fatalf("run 5 expected item-1 moved to Waiting on Author after :ci-green completed, got %+v", updates)
 	}
 }

@@ -195,7 +195,56 @@ func TestNeedsReReview(t *testing.T) {
 			},
 		},
 		{
-			name: "comment-only team interaction without formal review does not trigger",
+			name: "comment-only team interaction followed by author reply triggers fallback",
+			pr: PullRequestDetail{
+				Author:     "author",
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					at(base, "matthyx"),
+					at(base.Add(time.Hour), "author"),
+				},
+			},
+			wantOK: true,
+			wantTrigger: reReviewTrigger{
+				Reason:     "author-comment",
+				Key:        newSHA + "@" + base.Add(time.Hour).UTC().Format(time.RFC3339),
+				ActivityAt: base.Add(time.Hour),
+			},
+		},
+		{
+			name: "comment-only team interaction followed by newer commit triggers fallback",
+			pr: PullRequestDetail{
+				Author:       "author",
+				HeadRefOid:   newSHA,
+				LastCommitAt: base.Add(time.Hour),
+				Conversation: []CommentEvent{
+					at(base, "matthyx"),
+				},
+			},
+			wantOK:      true,
+			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, HasNewCommit: true},
+		},
+		{
+			name: "comment-only team interaction followed by newer commit and author reply triggers combined",
+			pr: PullRequestDetail{
+				Author:       "author",
+				HeadRefOid:   newSHA,
+				LastCommitAt: base.Add(30 * time.Minute),
+				Conversation: []CommentEvent{
+					at(base, "matthyx"),
+					at(base.Add(time.Hour), "author"),
+				},
+			},
+			wantOK: true,
+			wantTrigger: reReviewTrigger{
+				Reason:       "new-commit+author-comment",
+				Key:          newSHA + "@" + base.Add(time.Hour).UTC().Format(time.RFC3339),
+				HasNewCommit: true,
+				ActivityAt:   base.Add(time.Hour),
+			},
+		},
+		{
+			name: "comment-only team interaction with no subsequent author update does not trigger",
 			pr: PullRequestDetail{
 				Author:     "author",
 				HeadRefOid: newSHA,
@@ -204,6 +253,45 @@ func TestNeedsReReview(t *testing.T) {
 				},
 			},
 			wantOK: false,
+		},
+		{
+			name: "pr-limit bot comment followed by author reply does not trigger",
+			pr: PullRequestDetail{
+				Author:     "author",
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					botAt(base, "matthyx"),
+					at(base.Add(time.Hour), "author"),
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "UNKNOWN mergeable with needs-rebase label is skipped as conflicting",
+			pr: PullRequestDetail{
+				Author:     "author",
+				Mergeable:  "UNKNOWN",
+				Labels:     []Label{{Name: labelNeedsRebase}},
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, oldSHA),
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "MERGEABLE with stale needs-rebase label is not skipped",
+			pr: PullRequestDetail{
+				Author:     "author",
+				Mergeable:  mergeableMergeable,
+				Labels:     []Label{{Name: labelNeedsRebase}},
+				HeadRefOid: newSHA,
+				Conversation: []CommentEvent{
+					rev(base, "matthyx", reviewChangesRequested, oldSHA),
+				},
+			},
+			wantOK:      true,
+			wantTrigger: reReviewTrigger{Reason: "new-commit", Key: newSHA, HasNewCommit: true, LastReviewCommit: oldSHA},
 		},
 		{
 			name: "draft PR with new commit after team review still triggers",
@@ -584,8 +672,110 @@ func TestAgentAlreadyChecked(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := agentAlreadyChecked(tc.comments, headSHA, tc.trigger); got != tc.want {
+			if got := agentAlreadyChecked(tc.comments, headSHA, tc.trigger, time.Time{}); got != tc.want {
 				t.Errorf("agentAlreadyChecked() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	t.Run("CIGreen trigger requires agent comment after minAgentAt", func(t *testing.T) {
+		ciTrigger := reReviewTrigger{Reason: "new-commit+ci-green", Key: headSHA + ":ci-green", HasNewCommit: true, CIGreen: true}
+		sentAt := activityAt.Add(10 * time.Minute)
+		oldComments := []multicaComment{{AuthorType: "agent", Content: "Checked " + headSHA + ", CI pending", CreatedAt: activityAt}}
+		newComments := append(oldComments, multicaComment{AuthorType: "agent", Content: "Rechecked after CI green", CreatedAt: sentAt.Add(time.Minute)})
+		if agentAlreadyChecked(oldComments, headSHA, ciTrigger, time.Time{}) {
+			t.Error("expected false before :ci-green is sent (zero minAgentAt)")
+		}
+		if agentAlreadyChecked(oldComments, headSHA, ciTrigger, sentAt) {
+			t.Error("expected false when only pre-send agent comment exists")
+		}
+		if !agentAlreadyChecked(newComments, headSHA, ciTrigger, sentAt) {
+			t.Error("expected true when agent comment landed after minAgentAt and headSHA was mentioned")
+		}
+	})
+}
+
+func TestUpgradeTriggerForCIGreen(t *testing.T) {
+	base := signalBase
+	oldSHA := "1111111111111111111111111111111111111111"
+	newSHA := "2222222222222222222222222222222222222222"
+	baseTrigger := reReviewTrigger{Reason: "new-commit", Key: newSHA, HasNewCommit: true, LastReviewCommit: oldSHA}
+
+	tests := []struct {
+		name        string
+		pr          PullRequestDetail
+		stored      StoredPRState
+		wantKey     string
+		wantCIGreen bool
+	}{
+		{
+			name:        "PENDING to SUCCESS without review on head upgrades",
+			pr:          PullRequestDetail{HeadRefOid: newSHA, CIState: "SUCCESS", ReviewDecision: reviewChangesRequested, Conversation: []CommentEvent{{Login: "matthyx", At: base, State: reviewChangesRequested, CommitOID: oldSHA}}},
+			stored:      StoredPRState{LastReReviewKey: newSHA, LastReReviewCIState: "PENDING"},
+			wantKey:     newSHA + ":ci-green",
+			wantCIGreen: true,
+		},
+		{
+			name:        "EXPECTED to SUCCESS upgrades",
+			pr:          PullRequestDetail{HeadRefOid: newSHA, CIState: "SUCCESS", ReviewDecision: reviewChangesRequested},
+			stored:      StoredPRState{LastReReviewKey: newSHA, LastReReviewCIState: "EXPECTED"},
+			wantKey:     newSHA + ":ci-green",
+			wantCIGreen: true,
+		},
+		{
+			name:        "NONE to SUCCESS upgrades",
+			pr:          PullRequestDetail{HeadRefOid: newSHA, CIState: "SUCCESS", ReviewDecision: reviewChangesRequested},
+			stored:      StoredPRState{LastReReviewKey: newSHA, LastReReviewCIState: "NONE"},
+			wantKey:     newSHA + ":ci-green",
+			wantCIGreen: true,
+		},
+		{
+			name:        "empty stored CI state (pre-migration) does not upgrade",
+			pr:          PullRequestDetail{HeadRefOid: newSHA, CIState: "SUCCESS", ReviewDecision: reviewChangesRequested},
+			stored:      StoredPRState{LastReReviewKey: newSHA, LastReReviewCIState: ""},
+			wantKey:     newSHA,
+			wantCIGreen: false,
+		},
+		{
+			name:        "FAILURE stored CI state does not upgrade",
+			pr:          PullRequestDetail{HeadRefOid: newSHA, CIState: "SUCCESS", ReviewDecision: reviewChangesRequested},
+			stored:      StoredPRState{LastReReviewKey: newSHA, LastReReviewCIState: "FAILURE"},
+			wantKey:     newSHA,
+			wantCIGreen: false,
+		},
+		{
+			name:        "SUCCESS stored CI state does not upgrade",
+			pr:          PullRequestDetail{HeadRefOid: newSHA, CIState: "SUCCESS", ReviewDecision: reviewChangesRequested},
+			stored:      StoredPRState{LastReReviewKey: newSHA, LastReReviewCIState: "SUCCESS"},
+			wantKey:     newSHA,
+			wantCIGreen: false,
+		},
+		{
+			name:        "formal team review already on head does not upgrade",
+			pr:          PullRequestDetail{HeadRefOid: newSHA, CIState: "SUCCESS", ReviewDecision: reviewChangesRequested, Conversation: []CommentEvent{{Login: "matthyx", At: base, State: reviewChangesRequested, CommitOID: newSHA}}},
+			stored:      StoredPRState{LastReReviewKey: newSHA, LastReReviewCIState: "PENDING"},
+			wantKey:     newSHA,
+			wantCIGreen: false,
+		},
+		{
+			name:        "APPROVED PR does not upgrade",
+			pr:          PullRequestDetail{HeadRefOid: newSHA, CIState: "SUCCESS", ReviewDecision: reviewApproved},
+			stored:      StoredPRState{LastReReviewKey: newSHA, LastReReviewCIState: "PENDING"},
+			wantKey:     newSHA,
+			wantCIGreen: false,
+		},
+		{
+			name:        "already-sent ci-green key is preserved",
+			pr:          PullRequestDetail{HeadRefOid: newSHA, CIState: "SUCCESS", ReviewDecision: reviewChangesRequested},
+			stored:      StoredPRState{LastReReviewKey: newSHA + ":ci-green", LastReReviewCIState: "PENDING"},
+			wantKey:     newSHA + ":ci-green",
+			wantCIGreen: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := upgradeTriggerForCIGreen(tc.pr, tc.stored, baseTrigger, myTeam)
+			if got.Key != tc.wantKey || got.CIGreen != tc.wantCIGreen {
+				t.Errorf("upgradeTriggerForCIGreen() = (%q, ciGreen=%v), want (%q, ciGreen=%v)", got.Key, got.CIGreen, tc.wantKey, tc.wantCIGreen)
 			}
 		})
 	}

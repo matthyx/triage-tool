@@ -765,10 +765,13 @@ func (c *RealGHClient) getOpenPulls(ctx context.Context, owner, name, repo strin
 			timed := make([]timedEvent, 0, len(pr.Comments.Nodes)+len(pr.Reviews.Nodes))
 			hasPRLimitComment := false
 			for _, c := range pr.Comments.Nodes {
-				if strings.Contains(c.Body, prLimitCommentMarker) {
+				isPRLimit := strings.Contains(c.Body, prLimitCommentMarker)
+				if isPRLimit {
 					hasPRLimitComment = true
 				}
-				timed = append(timed, timedEvent{c.CreatedAt, CommentEvent{Login: c.Author.Login, IsBot: !c.Author.isHuman(), At: c.CreatedAt}})
+				// Treat pr-limit comments posted under a maintainer's token as automated
+				// so replies to the cap notice never pull held PRs into Needs Reviewer.
+				timed = append(timed, timedEvent{c.CreatedAt, CommentEvent{Login: c.Author.Login, IsBot: !c.Author.isHuman() || isPRLimit, At: c.CreatedAt}})
 			}
 			for _, r := range pr.Reviews.Nodes {
 				// PENDING reviews are unsubmitted drafts, invisible to everyone else,

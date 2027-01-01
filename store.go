@@ -50,11 +50,13 @@ type StoredPRState struct {
 	HeadSHA            string
 	ReviewDecision     string
 	PRLimitCommentedAt time.Time
-	MulticaIssueID     string
-	MulticaIdentifier  string
-	MulticaStatus      string
-	LastReReviewKey    string
-	MulticaSyncedAt    time.Time
+	MulticaIssueID           string
+	MulticaIdentifier        string
+	MulticaStatus            string
+	LastReReviewKey          string
+	LastReReviewCompletedKey string
+	LastReReviewCIState      string
+	MulticaSyncedAt          time.Time
 }
 
 type PREvent struct {
@@ -124,6 +126,7 @@ type Store interface {
 	SyncOpenPRs(ctx context.Context, runID int64, now time.Time, allPRDetails map[string]PullRequestDetail) (map[string]StoredPRState, error)
 	MarkPRLimitCommented(ctx context.Context, prURL string, at time.Time) error
 	SaveMulticaTicket(ctx context.Context, prURL, issueID, identifier, status, lastReReviewKey string, syncedAt time.Time) error
+	SaveReReviewOutcome(ctx context.Context, prURL, completedKey, ciState string, syncedAt time.Time) error
 	ClearMulticaTicket(ctx context.Context, prURL string) error
 	RecordPREvent(ctx context.Context, ev PREvent) error
 	RecordContributorSnapshots(ctx context.Context, snaps []ContributorSnapshot) error
@@ -145,7 +148,10 @@ func (noopStore) MarkPRLimitCommented(context.Context, string, time.Time) error 
 func (noopStore) SaveMulticaTicket(context.Context, string, string, string, string, string, time.Time) error {
 	return nil
 }
-func (noopStore) ClearMulticaTicket(context.Context, string) error              { return nil }
+func (noopStore) SaveReReviewOutcome(context.Context, string, string, string, time.Time) error {
+	return nil
+}
+func (noopStore) ClearMulticaTicket(context.Context, string) error { return nil }
 func (noopStore) RecordPREvent(context.Context, PREvent) error                  { return nil }
 func (noopStore) RecordContributorSnapshots(context.Context, []ContributorSnapshot) error {
 	return nil
@@ -243,11 +249,13 @@ CREATE TABLE IF NOT EXISTS pr_state (
 	head_sha              TEXT NOT NULL,
 	review_decision       TEXT NOT NULL,
 	pr_limit_commented_at TEXT,
-	multica_issue_id      TEXT,
-	multica_identifier    TEXT,
-	multica_status        TEXT,
-	last_rereview_key     TEXT,
-	multica_synced_at     TEXT
+	multica_issue_id           TEXT,
+	multica_identifier         TEXT,
+	multica_status             TEXT,
+	last_rereview_key          TEXT,
+	last_rereview_completed_key TEXT,
+	last_rereview_ci_state     TEXT,
+	multica_synced_at          TEXT
 );
 
 CREATE TABLE IF NOT EXISTS pr_events (
@@ -282,8 +290,64 @@ CREATE TABLE IF NOT EXISTS gh_cache (
 	updated_at TEXT NOT NULL
 );
 `
-	_, err := s.db.Exec(schema)
-	return err
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	return s.ensurePRStateColumns()
+}
+
+func (s *SQLiteStore) ensurePRStateColumns() error {
+	rows, err := s.db.Query(`PRAGMA table_info(pr_state)`)
+	if err != nil {
+		return fmt.Errorf("inspect pr_state columns: %w", err)
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan pr_state column: %w", err)
+		}
+		existing[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	migrations := []struct {
+		name string
+		stmt string
+	}{
+		{
+			name: "last_rereview_completed_key",
+			stmt: `ALTER TABLE pr_state ADD COLUMN last_rereview_completed_key TEXT`,
+		},
+		{
+			name: "last_rereview_ci_state",
+			stmt: `ALTER TABLE pr_state ADD COLUMN last_rereview_ci_state TEXT`,
+		},
+	}
+	for _, m := range migrations {
+		if existing[m.name] {
+			continue
+		}
+		if _, err := s.db.Exec(m.stmt); err != nil {
+			return fmt.Errorf("add pr_state.%s: %w", m.name, err)
+		}
+	}
+	return nil
+}
+
+// normalizeCIStateForStore distinguishes a pre-migration empty column ("") from
+// a re-review performed on a PR that had no CI status rollup ("NONE").
+func normalizeCIStateForStore(ciState string) string {
+	return cmp.Or(ciState, "NONE")
 }
 
 func fmtTime(t time.Time) string {
@@ -379,7 +443,8 @@ SELECT
 	COALESCE(closed_at, ''), is_draft, mergeable, head_sha, review_decision,
 	COALESCE(pr_limit_commented_at, ''), COALESCE(multica_issue_id, ''),
 	COALESCE(multica_identifier, ''), COALESCE(multica_status, ''),
-	COALESCE(last_rereview_key, ''), COALESCE(multica_synced_at, '')
+	COALESCE(last_rereview_key, ''), COALESCE(last_rereview_completed_key, ''),
+	COALESCE(last_rereview_ci_state, ''), COALESCE(multica_synced_at, '')
 FROM pr_state`)
 	if err != nil {
 		return nil, err
@@ -394,7 +459,7 @@ FROM pr_state`)
 			&st.PRURL, &st.Repo, &st.Number, &st.Author, &createdAt, &firstSeen, &lastSeen,
 			&closedAt, &isDraft, &st.Mergeable, &st.HeadSHA, &st.ReviewDecision,
 			&limitAt, &st.MulticaIssueID, &st.MulticaIdentifier, &st.MulticaStatus,
-			&st.LastReReviewKey, &syncedAt,
+			&st.LastReReviewKey, &st.LastReReviewCompletedKey, &st.LastReReviewCIState, &syncedAt,
 		); err != nil {
 			_ = rows.Close()
 			return nil, err
@@ -559,6 +624,21 @@ WHERE pr_url = ?`,
 	return err
 }
 
+func (s *SQLiteStore) SaveReReviewOutcome(ctx context.Context, prURL, completedKey, ciState string, syncedAt time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+UPDATE pr_state SET
+	last_rereview_completed_key = CASE WHEN ? != '' THEN ? ELSE last_rereview_completed_key END,
+	last_rereview_ci_state = CASE WHEN ? != '' THEN ? ELSE last_rereview_ci_state END,
+	multica_synced_at = ?
+WHERE pr_url = ?`,
+		completedKey, completedKey,
+		ciState, ciState,
+		fmtTime(syncedAt),
+		prURL,
+	)
+	return err
+}
+
 func (s *SQLiteStore) ClearMulticaTicket(ctx context.Context, prURL string) error {
 	_, err := s.db.ExecContext(ctx, `
 UPDATE pr_state SET
@@ -566,6 +646,8 @@ UPDATE pr_state SET
 	multica_identifier = NULL,
 	multica_status = NULL,
 	last_rereview_key = NULL,
+	last_rereview_completed_key = NULL,
+	last_rereview_ci_state = NULL,
 	multica_synced_at = NULL
 WHERE pr_url = ?`,
 		prURL,
